@@ -20,6 +20,15 @@ func OSEnv() Env {
 	return e
 }
 
+// List is the environment as KEY=value lines, for a child process.
+func (e Env) List() []string {
+	out := make([]string, 0, len(e))
+	for k, v := range e {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
 // NowMS is the time in milliseconds, as the Node version's Date.now().
 func NowMS() int64 { return time.Now().UnixMilli() }
 

@@ -796,6 +796,21 @@ func (s *Store) MarkRead(key string, ids []int64, now int64) error {
 	})
 }
 
+// LatestMessages is the newest messages of all, oldest first, for the terminal.
+func (s *Store) LatestMessages(limit int) ([]Message, error) {
+	rows, err := queryAll[Message](s, "SELECT * FROM messages ORDER BY id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+		rows[i], rows[j] = rows[j], rows[i]
+	}
+	return rows, nil
+}
+
+// CountRows runs a query that returns one number.
+func (s *Store) CountRows(q string, args ...any) (int64, error) { return s.queryInt(q, args...) }
+
 // Recent is the latest messages to or from this session, and to everyone, read or not.
 func (s *Store) Recent(key string, limit int) ([]Message, error) {
 	me, err := s.Session(key)

@@ -9,14 +9,41 @@ import (
 	"regexp"
 	"strconv"
 	"testing"
+	"time"
 )
 
-// The test binary also plays a "session process" for the concurrency test.
+// The test binary also plays the processes Claude Code starts: a writer for
+// the concurrency test, the MCP server, a hook, a busy program.
 func TestMain(m *testing.M) {
 	if os.Getenv("BRIDGE_TEST_WRITER") != "" {
 		os.Exit(runWriter())
 	}
+	switch os.Getenv("BRIDGE_TEST_MODE") {
+	case "serve":
+		os.Exit(Serve(OSEnv(), os.Stdin, os.Stdout, os.Stderr))
+	case "hook":
+		os.Exit(RunHook(os.Getenv("BRIDGE_TEST_HOOK"), OSEnv(), os.Stdin, os.Stdout, os.Stderr))
+	case "sleep":
+		time.Sleep(20 * time.Second)
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
+}
+
+var reSessionVars = regexp.MustCompile(`(?i)^(CLAUDE|ANTHROPIC|MCP_|BRIDGE_TEST_)`)
+
+// cleanEnv is this process's environment without the real session's own variables.
+func cleanEnv(extra map[string]string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if !reSessionVars.MatchString(kv) {
+			out = append(out, kv)
+		}
+	}
+	for k, v := range extra {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 // runWriter joins, sends messages to the receiver, then races for the same

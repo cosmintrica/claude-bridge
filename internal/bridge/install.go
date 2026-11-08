@@ -1,0 +1,586 @@
+// What `claude-bridge setup` writes, and the setup itself. The pieces it
+// writes are plain functions, so the tests can check them without touching
+// real files.
+//
+// Layout in the bridge's home (~/.claude-bridge):
+//
+//	bin/claude-bridge(.exe)   the program; Claude's settings point at it
+//	bin/old/                  earlier copies that running sessions may still use
+//
+// An update puts the new program in place (a running copy is first moved to
+// bin/old, which Windows allows), so Claude's settings are written only once.
+// A session keeps the server it started with; hooks use the new program at once.
+package bridge
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	Name       = "claude-bridge"
+	Permission = "mcp__claude-bridge"
+)
+
+// Paths are written with forward slashes, which every shell and Claude Code read alike.
+type Paths struct{ Home, Binary string }
+
+func fwd(p string) string { return strings.ReplaceAll(p, `\`, "/") }
+
+func PathsFor(home, binaryName string) Paths {
+	return Paths{Home: fwd(home), Binary: fwd(filepath.Join(home, "bin", binaryName))}
+}
+
+func InstallPaths(home string) Paths { return PathsFor(home, BinaryName()) }
+
+func McpEntry(p Paths) *OMap {
+	return omap("type", "stdio", "command", p.Binary, "args", []any{"serve"}, "env", NewOMap())
+}
+
+// HookCommand: Claude Code runs a hook through Git Bash, PowerShell or sh,
+// depending on the version and the computer. A command without quotes reads
+// the same in all of them. "exit $LASTEXITCODE" keeps the program's exit code:
+// PowerShell would turn the 2 that wakes a session into 1, while in Bash and sh
+// the unset variable leaves a plain "exit", which keeps the last command's code too.
+// A path with a space has to be quoted, which PowerShell does not run; the hooks
+// then simply do nothing.
+func HookCommand(p Paths, mode string) string {
+	bin := p.Binary
+	if strings.ContainsAny(bin, " \t") {
+		bin = `"` + bin + `"`
+	}
+	return bin + " hook " + mode + "; exit $LASTEXITCODE"
+}
+
+func BridgeHooks(p Paths) *OMap {
+	entry := func(mode string) *OMap {
+		return omap("type", "command", "command", HookCommand(p, mode), "timeout", json.Number("15"))
+	}
+	return omap(
+		// At start, resume, clear and compact: who am I, who else works, handoffs.
+		"SessionStart", omap("hooks", []any{entry("start")}),
+		// When the user writes: mention unread messages.
+		"UserPromptSubmit", omap("hooks", []any{entry("prompt")}),
+		// Before a file edit: refuse files another active session claimed.
+		"PreToolUse", omap("matcher", "Edit|Write|MultiEdit|NotebookEdit", "hooks", []any{entry("guard")}),
+		// After every turn: wait in the background; a direct message wakes the session (exit code 2).
+		// rewakeMessage and rewakeSummary replace Claude Code's default "Stop hook blocking error" label.
+		"Stop", omap("hooks", []any{omap(
+			"type", "command",
+			"command", HookCommand(p, "stop"),
+			"asyncRewake", true,
+			"rewakeMessage", "claude-bridge woke this session:",
+			"rewakeSummary", "claude-bridge: a message from another session",
+			"timeout", json.Number("43200"),
+		)}),
+	)
+}
+
+var (
+	reBridgeWord = regexp.MustCompile(`(?i)claude-bridge`)
+	reNodeHook   = regexp.MustCompile(`hook\.m?js"? (start|stop|prompt|guard)\b`)
+	reGoHook     = regexp.MustCompile(`(?i)claude-bridge(\.exe)?"? hook (start|stop|prompt|guard)\b`)
+)
+
+// isBridgeHook finds this program's hooks and those of the Node version, so an
+// update replaces them and a removal takes them all out.
+func isBridgeHook(h any) bool {
+	m, ok := h.(*OMap)
+	if !ok {
+		return false
+	}
+	v, _ := m.Get("command")
+	c, ok := v.(string)
+	return ok && reBridgeWord.MatchString(c) && (reNodeHook.MatchString(c) || reGoHook.MatchString(c))
+}
+
+// WithoutBridge is the settings without any claude-bridge hook or permission.
+// Everything else stays as it was.
+func WithoutBridge(settings *OMap) *OMap {
+	s := cloneJSON(settings).(*OMap)
+	if v, ok := s.Get("hooks"); ok {
+		if hooks, ok := v.(*OMap); ok {
+			for _, event := range hooks.Keys() {
+				ev, _ := hooks.Get(event)
+				entries, ok := ev.([]any)
+				if !ok {
+					continue
+				}
+				var kept []any
+				for _, e := range entries {
+					em, isObj := e.(*OMap)
+					var list []any
+					if isObj {
+						hv, _ := em.Get("hooks")
+						list, isObj = hv.([]any)
+					}
+					if !isObj {
+						kept = append(kept, e)
+						continue
+					}
+					var rest []any
+					for _, h := range list {
+						if !isBridgeHook(h) {
+							rest = append(rest, h)
+						}
+					}
+					if len(rest) == 0 {
+						continue
+					}
+					em.Set("hooks", rest)
+					kept = append(kept, em)
+				}
+				if len(kept) > 0 {
+					hooks.Set(event, kept)
+				} else {
+					hooks.Delete(event)
+				}
+			}
+			if hooks.Len() == 0 {
+				s.Delete("hooks")
+			}
+		}
+	}
+	if v, ok := s.Get("permissions"); ok {
+		if perms, ok := v.(*OMap); ok {
+			if av, ok := perms.Get("allow"); ok {
+				if allow, ok := av.([]any); ok {
+					var rest []any
+					for _, x := range allow {
+						if x != Permission {
+							rest = append(rest, x)
+						}
+					}
+					if len(rest) > 0 {
+						perms.Set("allow", rest)
+					} else {
+						perms.Delete("allow")
+					}
+					if perms.Len() == 0 {
+						s.Delete("permissions")
+					}
+				}
+			}
+		}
+	}
+	return s
+}
+
+func WithBridge(settings *OMap, p Paths) *OMap {
+	s := WithoutBridge(settings)
+	hooks, _ := getOMap(s, "hooks")
+	if hooks == nil {
+		hooks = NewOMap()
+		s.Set("hooks", hooks)
+	}
+	want := BridgeHooks(p)
+	for _, event := range want.Keys() {
+		entry, _ := want.Get(event)
+		v, _ := hooks.Get(event)
+		list, _ := v.([]any)
+		hooks.Set(event, append(list, entry))
+	}
+	perms, _ := getOMap(s, "permissions")
+	if perms == nil {
+		perms = NewOMap()
+		s.Set("permissions", perms)
+	}
+	v, _ := perms.Get("allow")
+	allow, _ := v.([]any)
+	perms.Set("allow", append(allow, Permission))
+	return s
+}
+
+func getOMap(m *OMap, k string) (*OMap, bool) {
+	v, ok := m.Get(k)
+	if !ok {
+		return nil, false
+	}
+	o, ok := v.(*OMap)
+	return o, ok
+}
+
+func sameJSON(a, b any) bool { return CompactJSON(a) == CompactJSON(b) }
+
+// ---- the setup itself ----
+
+func globalConfigPath(env Env) string {
+	if d := env["CLAUDE_CONFIG_DIR"]; d != "" {
+		return filepath.Join(d, ".claude.json")
+	}
+	return filepath.Join(homeDir(), ".claude.json")
+}
+
+func readOrdered(file string) (*OMap, error) {
+	data, err := os.ReadFile(file)
+	if os.IsNotExist(err) {
+		return NewOMap(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	v, err := ParseOrdered(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %v", file, err)
+	}
+	m, ok := v.(*OMap)
+	if !ok {
+		return nil, fmt.Errorf("%s does not hold a JSON object", file)
+	}
+	return m, nil
+}
+
+func writeAtomic(file string, data []byte) error {
+	tmp := file + ".claude-bridge.tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, file)
+}
+
+var reIndent = regexp.MustCompile(`\n( +|\t)"`)
+
+// writeJSONLike writes JSON with the file's own indentation and line endings.
+func writeJSONLike(file string, data *OMap) error {
+	old, err := os.ReadFile(file)
+	if err != nil {
+		old = []byte("{\n  \"x\": 1\n}\n")
+	}
+	indent := "  "
+	if m := reIndent.FindSubmatch(old); m != nil {
+		indent = string(m[1])
+	}
+	eol := "\n"
+	if bytes.Contains(old, []byte("\r\n")) {
+		eol = "\r\n"
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, []byte(CompactJSON(data)), "", indent); err != nil {
+		return err
+	}
+	text := strings.ReplaceAll(pretty.String(), "\n", eol) + eol
+	return writeAtomic(file, []byte(text))
+}
+
+func fileSHA(file string) (string, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func sameContent(a, b string) (bool, error) {
+	ha, err := fileSHA(a)
+	if err != nil {
+		return false, err
+	}
+	hb, err := fileSHA(b)
+	if err != nil {
+		return false, err
+	}
+	return ha == hb, nil
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// installBinary puts the program in place. A copy that running sessions use
+// cannot be overwritten on Windows, but it can be moved aside.
+func installBinary(src, dst string) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := dst + ".new"
+	if err := copyFile(src, tmp); err != nil {
+		return err
+	}
+	old := filepath.Join(dir, "old")
+	if _, err := os.Stat(dst); err == nil {
+		if err := os.MkdirAll(old, 0o755); err != nil {
+			return err
+		}
+		aside := filepath.Join(old, fmt.Sprintf("%d-%s", time.Now().UnixMilli(), filepath.Base(dst)))
+		if err := os.Rename(dst, aside); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// Copies no session runs any more can go; one still running stays for next time.
+	if entries, err := os.ReadDir(old); err == nil {
+		for _, e := range entries {
+			os.Remove(filepath.Join(old, e.Name()))
+		}
+	}
+	return nil
+}
+
+func backupFiles(home, action string, files ...string) (string, error) {
+	dir := filepath.Join(home, "backups", time.Now().Format("20060102-150405")+"-before-"+action)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		to := filepath.Join(dir, filepath.Base(file))
+		if err := os.WriteFile(to, data, 0o644); err != nil {
+			return "", err
+		}
+		a, _ := fileSHA(file)
+		b, _ := fileSHA(to)
+		if a == "" || a != b {
+			return "", fmt.Errorf("the backup of %s does not match; nothing was changed", file)
+		}
+	}
+	return dir, nil
+}
+
+func currentMcp(global string) *OMap {
+	j, err := readOrdered(global)
+	if err != nil {
+		return nil
+	}
+	servers, _ := getOMap(j, "mcpServers")
+	entry, _ := getOMap(servers, Name)
+	return entry
+}
+
+func mcpMatches(entry, want *OMap) bool {
+	if entry == nil || want == nil {
+		return false
+	}
+	c1, _ := entry.Get("command")
+	c2, _ := want.Get("command")
+	a1, _ := entry.Get("args")
+	a2, _ := want.Get("args")
+	return c1 == c2 && sameJSON(a1, a2)
+}
+
+// claudeCLI runs the claude command with the setup's own environment, so a
+// CLAUDE_CONFIG_DIR given to the setup is the one the command changes.
+// CLAUDE_BRIDGE_NO_CLI makes the setup write the file directly (the tests use it).
+func claudeCLI(env Env, args ...string) error {
+	if env["CLAUDE_BRIDGE_NO_CLI"] != "" {
+		return fmt.Errorf("the claude command is not used here")
+	}
+	cmd := exec.Command("claude", args...)
+	cmd.Env = env.List()
+	hideWindow(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("claude %s: %v %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// setMcp writes the MCP entry through `claude mcp` when the CLI is there (it
+// locks the file that running sessions write too), else directly.
+func setMcp(env Env, global string, want *OMap) error {
+	viaCLI := claudeCLI(env, "--version") == nil
+	if currentMcp(global) != nil {
+		if viaCLI {
+			if err := claudeCLI(env, "mcp", "remove", "--scope", "user", Name); err != nil {
+				return err
+			}
+		} else {
+			j, err := readOrdered(global)
+			if err != nil {
+				return err
+			}
+			if servers, _ := getOMap(j, "mcpServers"); servers != nil {
+				servers.Delete(Name)
+			}
+			if err := writeJSONLike(global, j); err != nil {
+				return err
+			}
+		}
+	}
+	if want == nil {
+		return nil
+	}
+	if viaCLI {
+		cmd, _ := want.Get("command")
+		args, _ := want.Get("args")
+		all := []string{"mcp", "add", "--scope", "user", Name, "--", cmd.(string)}
+		for _, a := range args.([]any) {
+			all = append(all, a.(string))
+		}
+		return claudeCLI(env, all...)
+	}
+	j, err := readOrdered(global)
+	if err != nil {
+		return err
+	}
+	servers, _ := getOMap(j, "mcpServers")
+	if servers == nil {
+		servers = NewOMap()
+		j.Set("mcpServers", servers)
+	}
+	servers.Set(Name, want)
+	return writeJSONLike(global, j)
+}
+
+// Setup installs, updates or removes the bridge.
+//
+//	claude-bridge setup                  show what would change
+//	claude-bridge setup --apply          install, or update to this program
+//	claude-bridge setup remove           show what removing would change
+//	claude-bridge setup remove --apply   take it out of Claude's settings
+func Setup(args []string, env Env, out io.Writer) int {
+	apply, action := false, "install"
+	for _, a := range args {
+		switch a {
+		case "--apply":
+			apply = true
+		case "remove":
+			action = "remove"
+		}
+	}
+	home := BridgeHome(env)
+	p := InstallPaths(home)
+	global := globalConfigPath(env)
+	settingsFile := filepath.Join(ClaudeConfigDir(env), "settings.json")
+	fail := func(err error) int {
+		fmt.Fprintf(out, "Nothing changed: %v\n", err)
+		return 1
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return fail(err)
+	}
+	settings, err := readOrdered(settingsFile)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := readOrdered(global); err != nil {
+		return fail(err)
+	}
+	var wantMcp *OMap
+	wantSettings := WithoutBridge(settings)
+	if action == "install" {
+		wantMcp = McpEntry(p)
+		wantSettings = WithBridge(settings, p)
+	}
+	mcpChange := currentMcp(global) != nil
+	if action == "install" {
+		mcpChange = !mcpMatches(currentMcp(global), wantMcp)
+	}
+	settingsChange := !sameJSON(settings, wantSettings)
+	binary := filepath.FromSlash(p.Binary)
+	binChange := false
+	if action == "install" {
+		same, _ := sameContent(self, binary)
+		binChange = !same
+	}
+
+	if action == "install" {
+		fmt.Fprintf(out, "claude-bridge %s for every Claude account on this computer:\n", Version)
+		if binChange {
+			was := "none"
+			if _, err := os.Stat(binary); err == nil {
+				was = "another version"
+			}
+			fmt.Fprintf(out, "- program: copy to %s (there now: %s)\n", p.Binary, was)
+		} else {
+			fmt.Fprintln(out, "- program: already current")
+		}
+	} else {
+		fmt.Fprintln(out, "Remove claude-bridge from Claude's settings (its messages and notes stay in its folder):")
+	}
+	mcpText := "no change"
+	if mcpChange {
+		mcpText = fmt.Sprintf("MCP server \"%s\" taken out", Name)
+		if wantMcp != nil {
+			mcpText = fmt.Sprintf("MCP server \"%s\" (user scope) -> %s serve", Name, p.Binary)
+		}
+	}
+	fmt.Fprintf(out, "- %s: %s\n", global, mcpText)
+	settingsText := "no change"
+	if settingsChange {
+		settingsText = "its hooks and permission taken out"
+		if action == "install" {
+			settingsText = fmt.Sprintf("hooks SessionStart, UserPromptSubmit, PreToolUse (edits), Stop (wake-up) and permission \"%s\"", Permission)
+		}
+	}
+	fmt.Fprintf(out, "- %s: %s\n", settingsFile, settingsText)
+	if !apply {
+		fmt.Fprintln(out, "\nNothing changed. Run again with --apply to do it.")
+		return 0
+	}
+
+	if binChange {
+		if err := installBinary(self, binary); err != nil {
+			return fail(err)
+		}
+	}
+	if mcpChange || settingsChange {
+		dir, err := backupFiles(home, action, global, settingsFile)
+		if err != nil {
+			return fail(err)
+		}
+		fmt.Fprintf(out, "Backup of Claude's settings: %s\n", dir)
+		if mcpChange {
+			if err := setMcp(env, global, wantMcp); err != nil {
+				fmt.Fprintf(out, "%v\n", err)
+			}
+		}
+		if settingsChange {
+			if err := writeJSONLike(settingsFile, wantSettings); err != nil {
+				fmt.Fprintf(out, "%v\n", err)
+			}
+		}
+	}
+	after, _ := readOrdered(settingsFile)
+	ok := sameJSON(after, wantSettings)
+	if action == "install" {
+		same, _ := sameContent(self, binary)
+		ok = ok && same && mcpMatches(currentMcp(global), wantMcp)
+	} else {
+		ok = ok && currentMcp(global) == nil
+	}
+	if ok {
+		fmt.Fprintln(out, "Done. New sessions get the bridge tools; hooks use the new program at once.")
+		return 0
+	}
+	fmt.Fprintln(out, "Something did not stick: check the two files; the backup is above.")
+	return 1
+}
