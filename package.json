@@ -1,6 +1,6 @@
 {
   "name": "claude-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local MCP server that lets Claude Code sessions on one computer, from every Claude account, message each other, share notes and claim files.",
   "type": "module",
   "private": true,

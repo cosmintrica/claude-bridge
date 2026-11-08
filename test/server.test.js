@@ -2,7 +2,8 @@
 // start them, talking the MCP protocol over stdio.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sessionEnv, startServer, tempDir } from './helpers.js';
+import path from 'node:path';
+import { sessionEnv, startServer, tempDir, writeConversation } from './helpers.js';
 
 test('two sessions on two accounts: who, a message, a shared note, a claim', async () => {
   const home = tempDir();
@@ -18,7 +19,7 @@ test('two sessions on two accounts: who, a message, a shared note, a claim', asy
     assert.equal(odd.result.protocolVersion, '2025-06-18', 'an unknown version gets the one we speak');
 
     const tools = (await a.request('tools/list')).result.tools.map((t) => t.name);
-    assert.deepEqual(tools, ['who', 'set_status', 'send_message', 'read_messages', 'list_notes', 'read_note', 'write_note', 'claim', 'release', 'list_claims', 'handoff', 'list_handoffs', 'take_handoff', 'cancel_handoff']);
+    assert.deepEqual(tools, ['who', 'set_status', 'send_message', 'read_messages', 'list_notes', 'read_note', 'write_note', 'claim', 'release', 'list_claims', 'handoff', 'list_handoffs', 'take_handoff', 'cancel_handoff', 'find_sessions', 'read_session']);
     assert.deepEqual((await a.request('ping')).result, {});
     assert.equal((await a.request('no/such')).error.code, -32601);
 
@@ -72,4 +73,21 @@ test('two sessions on two accounts: who, a message, a shared note, a claim', asy
     await Promise.all([a.close(), b.child.exitCode === null ? b.close() : null]);
   }
   assert.equal(a.stderr(), '', 'nothing on stderr');
+});
+
+test('reading another session over MCP: found by title or id, screenshots come back as images', async () => {
+  const home = tempDir();
+  writeConversation(path.join(home, 'claude-config'));
+  const a = startServer(sessionEnv(home, 1, 'Alpha session', 'alpha@example.test'), tempDir());
+  try {
+    assert.match(await a.tool('find_sessions', { query: 'forum' }), /- Forum editor work \[c0ffee11\] · \? · forum · feature\/forum · closed · last /);
+    assert.match(await a.tool('read_session', { session: 'c0ffee11' }), /User: Fix the forum tests/);
+    const r = await a.request('tools/call', { name: 'read_session', arguments: { session: 'Forum editor work', what: 'images' } });
+    assert.deepEqual(r.result.content.map((c) => c.type), ['text', 'text', 'image']);
+    assert.equal(r.result.content[2].mimeType, 'image/png');
+    const none = await a.request('tools/call', { name: 'read_session', arguments: { session: 'no such thing' } });
+    assert.equal(none.result.isError, true);
+  } finally {
+    await a.close();
+  }
 });

@@ -91,3 +91,47 @@ export function sessionEnv(home, n, name, email) {
     CLAUDE_BRIDGE_NAME: name,
   };
 }
+
+// ---- a made-up conversation, as Claude Code writes them ----
+
+// A 1x1 PNG.
+export const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+export function writeConversation(configDir, sessionId = 'c0ffee11-2222-3333-4444-555566667777') {
+  const at = (s) => `2026-11-08T10:00:${String(s).padStart(2, '0')}Z`;
+  const lines = [
+    { type: 'custom-title', customTitle: 'Forum editor work', sessionId },
+    { type: 'attachment', attachment: { type: 'session_context', context: { userEmail: 'private-person@example.test' } }, timestamp: at(0) },
+    { type: 'user', message: { role: 'user', content: 'Fix the forum tests' }, timestamp: at(1), cwd: '/work/forum', gitBranch: 'feature/forum', sessionId },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test', description: 'Run the tests' } }] }, timestamp: at(2) },
+    {
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: '> forum@1.0.0 test\n# tests 12\n# pass 11\n# fail 1\nnot ok 7 - posts keep order\nAPI_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz123456' }] },
+      timestamp: at(3),
+    },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't2', name: 'Edit', input: { file_path: '/work/forum/src/posts.js', old_string: 'a', new_string: 'b' } }] }, timestamp: at(4) },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't2', content: 'The file was updated.' }] }, timestamp: at(5) },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't3', name: 'mcp__Claude_Browser__computer', input: { action: 'screenshot' } }] }, timestamp: at(6) },
+    {
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 't3', content: [{ type: 'text', text: 'Screenshot taken' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }] }] },
+      timestamp: at(7),
+    },
+    {
+      type: 'user',
+      message: {
+        role: 'user',
+        content:
+          'Another Claude session sent a message: <cross-session-message from="uds:x" from-session="local_x" from-name="Checkout session" from-mode="prompting">Are the forum tests green?</cross-session-message>',
+      },
+      timestamp: at(8),
+    },
+    { type: 'api-request-blob', message: { content: [{ type: 'text', text: 'DUPLICATE SHOULD NOT SHOW' }] } },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Fixed: 12 of 12 tests pass. password: hunter2secret' }] }, timestamp: at(9) },
+  ];
+  const dir = path.join(configDir, 'projects', '-work-forum');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+  return file;
+}

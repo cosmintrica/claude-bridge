@@ -110,7 +110,23 @@ if (cmd === 'tool') {
   }
   const { createBridge } = await import('./bridge.js');
   const r = await createBridge({ via: 'terminal' }).call(arg, args);
-  console.log(r.content[0].text);
+  // Screenshots from read_session go to files a session can open with its Read tool.
+  const shots = path.join(bridgeHome(), 'images');
+  let n = 0;
+  for (const c of r.content) {
+    if (c.type === 'text') console.log(c.text);
+    else if (c.type === 'image') {
+      fs.mkdirSync(shots, { recursive: true });
+      for (const old of fs.readdirSync(shots)) {
+        const f = path.join(shots, old);
+        if (Date.now() - fs.statSync(f).mtimeMs > 24 * 3600_000) fs.rmSync(f, { force: true });
+      }
+      const ext = c.mimeType === 'image/jpeg' ? 'jpg' : c.mimeType === 'image/webp' ? 'webp' : 'png';
+      const file = path.join(shots, `${Date.now()}-${++n}.${ext}`);
+      fs.writeFileSync(file, Buffer.from(c.data, 'base64'));
+      console.log(`(saved as ${file.replace(/\\/g, '/')}; open it with your Read tool to see it)`);
+    }
+  }
   process.exit(r.isError ? 1 : 0);
 }
 

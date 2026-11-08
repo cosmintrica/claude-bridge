@@ -73,12 +73,13 @@ test('start: the session learns who it is, who else works, open handoffs and unr
 test('a session the bridge never saw joins through any hook, without bridge tools', async () => {
   const { s, a, env } = setup();
   const r = await hook('prompt', { session_id: 'sid-new', cwd: tempDir() }, { ...env, CLAUDE_CODE_HOST_SESSION_ID: 'local_c3c3c3c3-0000' }).done;
-  assert.deepEqual([r.code, r.stdout], [0, '']);
+  assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, /started before it was installed, so it has no bridge tools; use the bridge from your shell tool: "node .*cli\.js tool who"/, 'told once how to use the bridge');
   const row = s.session('local_c3c3c3c3-0000');
   assert.deepEqual([row.session_id, row.via, row.short], ['sid-new', 'hook', 'c3c3c3']);
   s.send({ from: a, to: row, body: 'can you see this?' });
   const notice = await hook('prompt', { session_id: 'sid-new' }, { ...env, CLAUDE_CODE_HOST_SESSION_ID: 'local_c3c3c3c3-0000' }).done;
   assert.match(JSON.parse(notice.stdout).hookSpecificOutput.additionalContext, /1 unread message .* Read them with node .*cli\.js tool read_messages/);
+  assert.doesNotMatch(notice.stdout, /started before it was installed/, 'and only once');
   s.close();
 });
 

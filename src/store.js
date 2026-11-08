@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 `;
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 function migrate(db) {
   if (db.prepare('PRAGMA user_version').get().user_version >= SCHEMA_VERSION) return;
@@ -136,6 +136,12 @@ function migrate(db) {
       for (const [name, type] of V2_COLUMNS) if (!have.has(name)) db.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${type}`);
       db.exec(SCHEMA_V2);
       db.exec('PRAGMA user_version = 2');
+    }
+    // v3: when a session without bridge tools was told how to use the bridge.
+    if (db.prepare('PRAGMA user_version').get().user_version < 3) {
+      const have = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+      if (!have.has('told_at')) db.exec('ALTER TABLE sessions ADD COLUMN told_at INTEGER');
+      db.exec('PRAGMA user_version = 3');
     }
     db.exec('COMMIT');
   } catch (e) {
@@ -245,6 +251,10 @@ export class Store {
       now,
     });
     return this.session(s.key);
+  }
+
+  markTold(key, now = Date.now()) {
+    this.st('UPDATE sessions SET told_at = ? WHERE key = ?').run(now, key);
   }
 
   touch(key, now = Date.now()) {

@@ -76,6 +76,7 @@ export function whoText(store, { env = process.env, selfKey = null, includeClose
   }
   const open = store.listHandoffs();
   if (open.length) lines.push('', handoffsText(open, { now }));
+  lines.push('', 'Live exchange with a running session: the built-in SendMessage to its name. What any session asked, ran, tested or saw: read_session.');
   return lines.join('\n');
 }
 
@@ -165,5 +166,6 @@ export function awarenessText(store, { env = process.env, selfKey, now = Date.no
   if (open.length) lines.push(handoffsText(open, { now }));
   if (unread) lines.push(`You have ${unread} unread message${unread === 1 ? '' : 's'} (read_messages).`);
   if (others.length || open.length) lines.push('Before you change files, check they are not claimed by another session, and claim yours.');
+  lines.push('read_session shows what any session on this computer was asked, ran, tested, changed or saw; the built-in SendMessage reaches running sessions of every account.');
   return lines.join('\n');
 }

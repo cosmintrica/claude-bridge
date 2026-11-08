@@ -15,11 +15,14 @@ Romanian user guide: [GHID.md](GHID.md).
 | `list_notes`, `read_note`, `write_note` | Shared notes: replace, append (stamped), delete, optional version check. |
 | `claim`, `release`, `list_claims` | Claim files, folders or tasks. The same file in any worktree of one repository is one claim. All or nothing. |
 | `handoff`, `list_handoffs`, `take_handoff`, `cancel_handoff` | Pass work to a session on any account: what is done and next, folder, branch, the path of the earlier conversation; claims move to the taker. Accounts no longer need copies of each other's sessions. |
+| `find_sessions`, `read_session` | Understand any session on this computer, any account, running or closed, from its conversation file: `overview` (asked, did, answered), `commands` (with the end of their output), `tests`, `files`, `images` (screenshots, returned as images), `messages`, or a word search. Context Claude Code adds (e-mail, organization, instructions, system prompt) is skipped and secret-looking text is masked. |
+
+For a live exchange between running sessions, Claude Code's built-in SendMessage already works across accounts on one computer (it finds sessions through the shared `~/.claude/sessions`); the bridge tells sessions so, and keeps messages for sessions that are not running.
 
 Hooks (installed with the server, and live at once in sessions that were already running):
 
 - **SessionStart**: the session joins the bridge and learns who it is, who else works on what, open handoffs and unread messages.
-- **UserPromptSubmit**: keeps the session on the bridge and mentions unread messages.
+- **UserPromptSubmit**: keeps the session on the bridge and mentions unread messages; a session that started before the install is told once how to use the bridge from its own shell tool.
 - **PreToolUse** on `Edit|Write|MultiEdit|NotebookEdit`: refuses an edit of a file that another active session claimed.
 - **Stop** (`asyncRewake`): after each turn a small background process waits and keeps the session on the bridge; a direct message makes it exit with code 2 and Claude Code wakes the idle session with the message's first lines (labelled by `rewakeMessage`/`rewakeSummary`, not as an error). Messages to `all` never wake anyone. At most one wake-up per 30 s and 30 per hour per session.
 
