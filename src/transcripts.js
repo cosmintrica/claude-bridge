@@ -11,6 +11,7 @@ import { claudeConfigDir } from './identity.js';
 const MB = 1024 * 1024;
 const MAX_TEXT = 15_000; // characters per answer
 const MAX_IMAGE_CHARS = 3_000_000; // base64 characters per screenshot
+const MIN_SHOT_CHARS = 20_000; // smaller images are crops or icons
 const TEST_COMMAND = /\b(test|tests|vitest|jest|pytest|mocha|playwright|go test|cargo test|phpunit|rspec|tsc --noEmit|lint)\b/i;
 const TEST_LINE = /\b(pass(ed|ing)?|fail(ed|ing|ures?)?|tests?\b|suites?|ok\b|not ok|errors?|✓|✗|✔|✖|×)/i;
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
@@ -288,8 +289,11 @@ export function sessionDigest(file, { what = 'overview', query = null, limit = 1
     '',
   ];
   if (want === 'images') {
-    const shots = [];
-    for (const e of r.events) for (const img of e.images || []) shots.push({ at: e.at, name: e.name, img, input: e.input });
+    const all = [];
+    for (const e of r.events) for (const img of e.images || []) all.push({ at: e.at, name: e.name, img, input: e.input });
+    // Small crops (a zoomed button, an icon) say little: prefer whole screenshots.
+    const whole = all.filter((s) => s.img.data.length >= MIN_SHOT_CHARS);
+    const shots = whole.length >= Math.min(images, all.length) ? whole : all;
     const chosen = shots.slice(0, Math.max(0, shots.length - skip)).slice(-images);
     const out = [];
     for (const s of chosen) {

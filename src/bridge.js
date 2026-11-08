@@ -377,7 +377,9 @@ export function createBridge({ env = process.env, ppid = process.ppid, store = o
         const run = running.get(c.sessionId);
         const state = run ? run.status || 'running' : 'closed';
         const mb = Math.round((c.size / 1048576) * 10) / 10;
-        return `- ${c.title || '(untitled)'} [${c.sessionId.slice(0, 8)}] · ${accountOf(c.sessionId) || '?'} · ${c.cwd ? path.basename(c.cwd) : '?'}${c.branch && c.branch !== 'HEAD' ? ` · ${c.branch}` : ''} · ${state} · last ${stamp(c.lastAt)} · ${mb} MB`;
+        // The same [id] as in `who` when the bridge knows the session.
+        const known = store.sessionBySessionId(c.sessionId);
+        return `- ${c.title || '(untitled)'} [${known ? known.short : c.sessionId.slice(0, 8)}] · ${known?.account || '?'} · ${c.cwd ? path.basename(c.cwd) : '?'}${c.branch && c.branch !== 'HEAD' ? ` · ${c.branch}` : ''} · ${state} · last ${stamp(c.lastAt)} · ${mb} MB`;
       });
       if (!rows.length) return `No conversation${q ? ` matching "${a.query}"` : ''} in the last ${days} days.`;
       return [`Conversations on this computer, every account, last ${days} days${q ? `, matching "${a.query}"` : ''} (newest first):`, ...rows, '', 'read_session with a name or [id] shows what one did. The account shows once a session has been on the bridge.'].join('\n');
