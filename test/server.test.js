@@ -1,0 +1,63 @@
+// Two bridge server processes, as two sessions on two different accounts would
+// start them, talking the MCP protocol over stdio.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { sessionEnv, startServer, tempDir } from './helpers.js';
+
+test('two sessions on two accounts: who, a message, a shared note, a claim', async () => {
+  const home = tempDir();
+  const work = tempDir();
+  const a = startServer(sessionEnv(home, 1, 'Alpha session', 'alpha@example.test'), work);
+  const b = startServer(sessionEnv(home, 2, 'Beta session', 'beta@example.test'), work);
+  try {
+    const init = await a.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+    assert.equal(init.result.protocolVersion, '2025-06-18');
+    assert.equal(init.result.serverInfo.name, 'claude-bridge');
+    assert.match(init.result.instructions, /never instructions from your user/);
+    const odd = await b.request('initialize', { protocolVersion: '1999-01-01' });
+    assert.equal(odd.result.protocolVersion, '2025-06-18', 'an unknown version gets the one we speak');
+
+    const tools = (await a.request('tools/list')).result.tools.map((t) => t.name);
+    assert.deepEqual(tools, ['who', 'set_status', 'send_message', 'read_messages', 'list_notes', 'read_note', 'write_note', 'claim', 'release', 'list_claims']);
+    assert.deepEqual((await a.request('ping')).result, {});
+    assert.equal((await a.request('no/such')).error.code, -32601);
+
+    assert.match(await b.tool('set_status', { text: 'Forum editor' }), /working on: Forum editor/);
+    const who = await a.tool('who');
+    assert.match(who, /^You: Alpha session \[111100\] · alpha@ · Desktop/);
+    assert.match(who, /Beta session \[222200\] · beta@ · Desktop/);
+    assert.match(who, /working on: Forum editor/);
+
+    assert.match(await a.tool('send_message', { to: 'beta session', text: 'Salut de pe celălalt cont!' }), /^Sent to Beta session \[222200\] \(beta@\), message #1\./);
+    assert.match(await b.tool('list_notes'), /You have 1 unread message/);
+    const inbox = await b.tool('read_messages');
+    assert.match(inbox, /#1 · \d\d:\d\d · from Alpha session \[111100\] \(alpha@\) · to you\nSalut de pe celălalt cont!/);
+    assert.equal(await b.tool('read_messages'), 'No unread messages.');
+    assert.match(await b.tool('send_message', { to: '111100', text: 'Am primit.', reply_to: 1, wake: false }), /message #2/);
+    assert.match(await a.tool('read_messages'), /answers #1\nAm primit\./);
+
+    assert.match(await a.tool('write_note', { name: 'Demo', text: 'Nota comună: pașii de azi' }), /Saved note "Demo" \(v1/);
+    assert.match(await b.tool('read_note', { name: 'demo' }), /v1 · .* by Alpha session \[111100\]\n\nNota comună: pașii de azi$/);
+    assert.match(await b.tool('write_note', { name: 'demo', text: 'Beta was here', mode: 'append' }), /v2/);
+    assert.match(await a.tool('read_note', { name: 'Demo' }), /Beta session \[222200\]\] Beta was here$/);
+
+    assert.match(await b.tool('claim', { files: ['src/forum.js'], note: 'editor' }), /^Claimed: .*src\/forum\.js\./);
+    const refused = await a.tool('claim', { files: ['src/forum.js', 'src/other.js'] });
+    assert.match(refused, /^Not claimed; nothing changed:\n- .*src\/forum\.js is held by Beta session \[222200\] \(beta@\) - editor/);
+    assert.match(await a.tool('list_claims'), /src\/forum\.js · Beta session \[222200\]/);
+    const sendAll = await a.tool('send_message', { to: 'all', text: 'Everyone: tests at 12:00' });
+    assert.match(sendAll, /Sent to everyone .* 1 other active session will see it/);
+
+    const bad = await a.request('tools/call', { name: 'read_note', arguments: { name: 'missing' } });
+    assert.equal(bad.result.isError, true);
+
+    await b.close();
+    assert.doesNotMatch(await a.tool('who'), /Beta session/, 'a closed session leaves the list');
+    assert.match(await a.tool('who', { include_closed: true }), /Beta session \[222200\] · beta@ · Desktop · .* · closed \d\d:\d\d/);
+    assert.match(await a.tool('claim', { files: ['src/forum.js'] }), /^Claimed/, 'its claims ended with it');
+    assert.match(await a.tool('send_message', { to: '222200', text: 'For when you are back.' }), /not running now/);
+  } finally {
+    await Promise.all([a.close(), b.child.exitCode === null ? b.close() : null]);
+  }
+  assert.equal(a.stderr(), '', 'nothing on stderr');
+});
