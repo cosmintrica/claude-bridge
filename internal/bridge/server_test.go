@@ -51,6 +51,28 @@ func startServer(t *testing.T, env map[string]string, cwd string) *testServer {
 	env["BRIDGE_TEST_MODE"] = "serve"
 	cmd.Env = cleanEnv(env)
 	cmd.Dir = cwd
+	return launch(t, cmd)
+}
+
+// startNodeServer starts the Node version's server from this repository.
+func startNodeServer(t *testing.T, env map[string]string, cwd string) *testServer {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	script, _ := filepath.Abs(filepath.Join("..", "..", "src", "server.js"))
+	if _, err := os.Stat(script); err != nil {
+		t.Skip("the Node version is not in this folder")
+	}
+	cmd := exec.Command(node, "--disable-warning=ExperimentalWarning", script)
+	cmd.Env = cleanEnv(env)
+	cmd.Dir = cwd
+	return launch(t, cmd)
+}
+
+func launch(t *testing.T, cmd *exec.Cmd) *testServer {
+	t.Helper()
 	stdin, err := cmd.StdinPipe()
 	mustOK(t, err)
 	stdout, err := cmd.StdoutPipe()
@@ -235,6 +257,32 @@ func TestTwoSessionsOnTwoAccountsWhoAMessageASharedNoteAClaim(t *testing.T) {
 	match(t, a.tool("send_message", map[string]any{"to": "222200", "text": "For when you are back."}), `not running now`)
 	a.close()
 	eq(t, a.stderr.String(), "", "nothing on stderr")
+}
+
+// While sessions move over, some run the Node version and some this one, on one storage file.
+func TestNodeAndGoServersShareOneStorage(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	g := startServer(t, sessionEnv(home, 1, "Go session", "go@example.test"), work)
+	defer g.close()
+	n := startNodeServer(t, sessionEnv(home, 2, "Node session", "node@example.test"), work)
+	defer n.close()
+	g.request("ping", nil) // a server answers once its session is on the bridge
+	n.request("ping", nil)
+	match(t, g.tool("who", nil), `Node session \[222200\] · node@ · Desktop`)
+	match(t, n.tool("who", nil), `Go session \[111100\] · go@ · Desktop`)
+	match(t, g.tool("send_message", map[string]any{"to": "222200", "text": "Salut din Go"}), `message #1\.`)
+	match(t, n.tool("read_messages", nil), `from Go session \[111100\] \(go@\) · to you\nSalut din Go`)
+	match(t, n.tool("send_message", map[string]any{"to": "111100", "text": "Salut din Node", "reply_to": 1}), `message #2\.`)
+	match(t, g.tool("read_messages", nil), `answers #1\nSalut din Node`)
+	match(t, n.tool("write_note", map[string]any{"name": "comun", "text": "pasul 1"}), `\(v1`)
+	match(t, g.tool("write_note", map[string]any{"name": "comun", "text": "pasul 2", "mode": "append"}), `\(v2`)
+	match(t, n.tool("read_note", map[string]any{"name": "comun"}), `Go session \[111100\]\] pasul 2$`)
+	match(t, n.tool("claim", map[string]any{"tasks": []string{"release"}}), `^Claimed: release \(task\)`)
+	match(t, g.tool("claim", map[string]any{"tasks": []string{"release"}}), `held by Node session \[222200\]`)
+	match(t, g.tool("handoff", map[string]any{"title": "Go work", "next": "Node continues"}), `^Handoff #1 is open`)
+	match(t, n.tool("take_handoff", map[string]any{"id": 1}), `^Handoff #1: Go work`)
+	match(t, g.tool("read_messages", nil), `I took your handoff #1 "Go work"`)
 }
 
 func TestReadingAnotherSessionOverMCPByTitleOrIDWithImages(t *testing.T) {

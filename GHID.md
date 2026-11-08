@@ -45,29 +45,31 @@ Sesiunea folosește singură uneltele podului.
 ## Te uiți din terminal (nu schimbi nimic)
 
 ```
-node .claude-bridge/bin/bridge.mjs who
-node .claude-bridge/bin/bridge.mjs claims
-node .claude-bridge/bin/bridge.mjs notes
-node .claude-bridge/bin/bridge.mjs note plan-azi
-node .claude-bridge/bin/bridge.mjs messages 20
-node .claude-bridge/bin/bridge.mjs handoffs
-node .claude-bridge/bin/bridge.mjs doctor
+.claude-bridge/bin/claude-bridge who
+.claude-bridge/bin/claude-bridge claims
+.claude-bridge/bin/claude-bridge notes
+.claude-bridge/bin/claude-bridge note plan-azi
+.claude-bridge/bin/claude-bridge messages 20
+.claude-bridge/bin/claude-bridge handoffs
+.claude-bridge/bin/claude-bridge doctor
 ```
 
 Le rulezi din folderul tău de utilizator. `doctor` verifică dacă totul e la locul lui.
 
 ## Instalare, actualizare, dezinstalare
 
-Din folderul `claude-bridge`:
+Podul e un singur program, `claude-bridge` (pe Windows `claude-bridge.exe`). Nu are nevoie de Node sau de altceva instalat. Din folderul `claude-bridge`, după ce programul e construit în `dist` (README spune cum):
 
-- `node scripts/setup.js` arată ce s-ar schimba și nu schimbă nimic.
-- `node scripts/setup.js --apply` instalează sau actualizează. Prima dată face o copie de siguranță a setărilor lui Claude în `.claude-bridge/backups`. La actualizări, setările lui Claude nu se mai schimbă: se schimbă doar codul din `.claude-bridge/app`.
-- `node scripts/setup.js remove --apply` scoate podul din setările lui Claude, tot cu o copie de siguranță înainte. Mesajele și notele rămân în `.claude-bridge`.
+- `dist/claude-bridge setup` arată ce s-ar schimba și nu schimbă nimic.
+- `dist/claude-bridge setup --apply` instalează sau actualizează: pune programul în `.claude-bridge/bin`. Prima dată face o copie de siguranță a setărilor lui Claude în `.claude-bridge/backups`. La actualizări, setările lui Claude nu se mai schimbă: se schimbă doar programul.
+- `dist/claude-bridge setup remove --apply` scoate podul din setările lui Claude, tot cu o copie de siguranță înainte. Mesajele și notele rămân în `.claude-bridge`.
 
-**Pe Mac:** copiezi folderul, instalezi Node 22.13 sau mai nou, apoi rulezi aceleași comenzi.
+O sesiune pornită înainte de o actualizare își păstrează versiunea până o redeschizi. Toate lucrează pe aceeași bază, deci se înțeleg între ele, și cele cu versiunea veche în Node.
+
+**Pe Mac:** folosești programul construit pentru Mac, cu aceleași comenzi.
 
 ## Dacă ceva nu merge
 
 - Rulează `doctor` (mai sus) și uită-te la rândurile cu FIX.
 - O sesiune nu are uneltele podului: e pornită înainte de instalare. Pornește una nouă sau las-o să răspundă prin terminal.
-- Vrei să-l oprești de tot: `node scripts/setup.js remove --apply`.
+- Vrei să-l oprești de tot: `.claude-bridge/bin/claude-bridge setup remove --apply`.

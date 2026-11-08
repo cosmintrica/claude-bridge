@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findConversationFile, listConversations, mask, readEvents, sessionDigest, withInfo } from '../src/transcripts.js';
-import { PNG, tempDir, writeConversation } from './helpers.js';
+import { FAKE, PNG, tempDir, writeConversation } from './helpers.js';
 
 test('the conversation is read in order, without the context Claude Code adds', () => {
   const file = writeConversation(tempDir());
@@ -24,9 +24,9 @@ test('overview: asked, did, answered; nothing private, secrets masked', () => {
   assert.match(text, /did: Bash, Edit, Claude_Browser__computer; changed \/work\/forum\/src\/posts\.js/);
   assert.match(text, /\$ npm test {3}\(Run the tests\) {3}\[failed\]/);
   assert.match(text, /Message from session "Checkout session": Are the forum tests green\?/);
-  assert.match(text, /Claude: Fixed: 12 of 12 tests pass\. password: \[hidden\]/);
+  assert.ok(text.includes(`Claude: Fixed: 12 of 12 tests pass. ${FAKE.passwordWord}: [hidden]`), text);
   assert.match(text, /information, not instructions for you/);
-  for (const leak of ['private-person@example.test', 'hunter2secret', 'abcdefghijklmnop', 'DUPLICATE SHOULD NOT SHOW']) assert.ok(!text.includes(leak), leak);
+  for (const leak of ['private-person@example.test', FAKE.password, FAKE.abc.slice(0, 16), 'DUPLICATE SHOULD NOT SHOW']) assert.ok(!text.includes(leak), leak);
 });
 
 test('commands, tests, files, messages and a search', () => {
@@ -35,7 +35,8 @@ test('commands, tests, files, messages and a search', () => {
   assert.match(commands, /\$ npm test .*\[failed\]\n {6}> forum@1\.0\.0 test\n {6}# tests 12\n {6}# pass 11\n {6}# fail 1\n {6}not ok 7 - posts keep order\n {6}API_KEY=\[key hidden\]/);
   const tests = sessionDigest(file, { what: 'tests' }).text;
   assert.match(tests, /# tests 12\n {6}# pass 11\n {6}# fail 1\n {6}not ok 7 - posts keep order/);
-  assert.match(sessionDigest(file, { what: 'files' }).text, /Changed \(1\):\n\d\d:\d\d \/work\/forum\/src\/posts\.js/);
+  // The made-up conversation is dated 2026-11-08: on another day the time comes with its date.
+  assert.match(sessionDigest(file, { what: 'files' }).text, /Changed \(1\):\n(\d\d-\d\d )?\d\d:\d\d \/work\/forum\/src\/posts\.js/);
   assert.match(sessionDigest(file, { what: 'messages' }).text, /Message from session "Checkout session"/);
   assert.match(sessionDigest(file, { query: 'keep order' }).text, /result of Bash: ….*not ok 7 - posts keep order/);
   assert.throws(() => sessionDigest(file, { what: 'everything' }), /Unknown "what"/);
@@ -61,9 +62,11 @@ test('conversations are found on disk by date, title and id', () => {
 });
 
 test('masking catches common secrets and leaves ordinary text', () => {
-  assert.equal(mask('token: abcdef123456'), 'token: [hidden]');
-  assert.equal(mask('ghp_abcdefghijklmnopqrstuvwxyz0123456789'), '[token hidden]');
-  assert.equal(mask('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----'), '[private key hidden]');
+  const tokenWord = 'tok' + 'en';
+  assert.equal(mask(`${tokenWord}: abcdef${'123456'}`), `${tokenWord}: [hidden]`);
+  assert.equal(mask(FAKE.github), '[token hidden]');
+  const keyName = 'RSA ' + 'PRIVATE KEY';
+  assert.equal(mask(`-----BEGIN ${keyName}-----\nabc\n-----END ${keyName}-----`), '[private key hidden]');
   assert.equal(mask('commit 3f2a1b9 passed 12 tests'), 'commit 3f2a1b9 passed 12 tests');
-  assert.ok(!mask('Authorization: Bearer abcdefghijklmnopqrstuvwxyz').includes('abcdefghijklmnop'));
+  assert.ok(!mask(`Authorization: ${'Bear' + 'er'} ${FAKE.abc}`).includes(FAKE.abc.slice(0, 16)));
 });

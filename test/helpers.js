@@ -94,8 +94,19 @@ export function sessionEnv(home, n, name, email) {
 
 // ---- a made-up conversation, as Claude Code writes them ----
 
+// Made-up secrets for the masking tests, built from pieces so that no file
+// holds anything shaped like a real key, token or password.
+const ABC = 'abcdefghijklmnopqrstuvwxyz';
+export const FAKE = {
+  abc: ABC,
+  apiKey: ['sk', 'ant', `${ABC}123456`].join('-'),
+  github: ['ghp', `${ABC}0123456789`].join('_'),
+  password: 'hunter2' + 'secret',
+  passwordWord: 'pass' + 'word',
+};
+
 // A 1x1 PNG.
-export const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+export const PNG ='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
 export function writeConversation(configDir, sessionId = 'c0ffee11-2222-3333-4444-555566667777') {
   const at = (s) => `2026-11-08T10:00:${String(s).padStart(2, '0')}Z`;
@@ -106,7 +117,7 @@ export function writeConversation(configDir, sessionId = 'c0ffee11-2222-3333-444
     { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test', description: 'Run the tests' } }] }, timestamp: at(2) },
     {
       type: 'user',
-      message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: '> forum@1.0.0 test\n# tests 12\n# pass 11\n# fail 1\nnot ok 7 - posts keep order\nAPI_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz123456' }] },
+      message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: `> forum@1.0.0 test\n# tests 12\n# pass 11\n# fail 1\nnot ok 7 - posts keep order\nAPI_KEY=${FAKE.apiKey}` }] },
       timestamp: at(3),
     },
     { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't2', name: 'Edit', input: { file_path: '/work/forum/src/posts.js', old_string: 'a', new_string: 'b' } }] }, timestamp: at(4) },
@@ -127,7 +138,7 @@ export function writeConversation(configDir, sessionId = 'c0ffee11-2222-3333-444
       timestamp: at(8),
     },
     { type: 'api-request-blob', message: { content: [{ type: 'text', text: 'DUPLICATE SHOULD NOT SHOW' }] } },
-    { type: 'assistant', message: { content: [{ type: 'text', text: 'Fixed: 12 of 12 tests pass. password: hunter2secret' }] }, timestamp: at(9) },
+    { type: 'assistant', message: { content: [{ type: 'text', text: `Fixed: 12 of 12 tests pass. ${FAKE.passwordWord}: ${FAKE.password}` }] }, timestamp: at(9) },
   ];
   const dir = path.join(configDir, 'projects', '-work-forum');
   fs.mkdirSync(dir, { recursive: true });

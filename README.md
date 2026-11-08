@@ -26,37 +26,50 @@ Hooks (installed with the server, and live at once in sessions that were already
 - **PreToolUse** on `Edit|Write|MultiEdit|NotebookEdit`: refuses an edit of a file that another active session claimed.
 - **Stop** (`asyncRewake`): after each turn a small background process waits and keeps the session on the bridge; a direct message makes it exit with code 2 and Claude Code wakes the idle session with the message's first lines (labelled by `rewakeMessage`/`rewakeSummary`, not as an error). Messages to `all` never wake anyone. At most one wake-up per 30 s and 30 per hour per session.
 
-Every hook fails open: if anything goes wrong, it does nothing. A session that started before the install has no bridge tools but joins through its hooks; it reads and answers with `node ~/.claude-bridge/bin/bridge.mjs tool <tool> key=value ...` from its own Bash or PowerShell tool.
+Every hook fails open: if anything goes wrong, it does nothing. A session that started before the install has no bridge tools but joins through its hooks; it reads and answers with `~/.claude-bridge/bin/claude-bridge tool <tool> key=value ...` from its own Bash or PowerShell tool.
 
 ## How it works
 
-- Claude Code starts one server per session (stdio JSON-RPC, no dependencies). All of them share one SQLite file, `~/.claude-bridge/bridge.db` (`CLAUDE_BRIDGE_HOME` moves the home), in WAL mode. Schema changes are additive only, since several versions may run at once.
+- The bridge is one program, `claude-bridge` (`claude-bridge.exe` on Windows), written in Go: `serve` is the MCP server, `hook <event>` the hooks, the other commands are for a terminal. It needs nothing else installed: SQLite comes with it ([modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), no C compiler).
+- Claude Code starts one server per session (stdio JSON-RPC). All of them share one SQLite file, `~/.claude-bridge/bridge.db` (`CLAUDE_BRIDGE_HOME` moves the home), in WAL mode. Schema changes are additive only, since several versions may run at once.
 - A server or hook finds its session from Claude Code's environment, the hook input and `~/.claude/sessions/<pid>.json` (name, folder, busy/idle). Desktop sessions are keyed by their record id, terminal sessions by their session id. A session is active while it checks in (server every 30 s, the background wait every 30 s).
 - Messages from other sessions are presented as information, never as instructions from the user.
 - Housekeeping every 6 hours: messages, finished handoffs and sessions older than 30 days go; notes stay.
 
+## Build
+
+Needs Go 1.27 or newer.
+
+```
+go build -trimpath -ldflags "-s -w" -o dist/claude-bridge.exe ./cmd/claude-bridge                                     # Windows
+GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/claude-bridge-mac-arm64 ./cmd/claude-bridge    # Mac, Apple chips
+GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/claude-bridge-mac-intel ./cmd/claude-bridge    # Mac, Intel
+```
+
 ## Install and update
 
-Needs Node.js 22.13 or newer (built-in `node:sqlite`).
-
 ```
-node scripts/setup.js                 # show what would change
-node scripts/setup.js --apply         # install, or update to this folder's code
-node scripts/setup.js remove --apply  # take it out of Claude's settings
+dist/claude-bridge setup                  # show what would change
+dist/claude-bridge setup --apply          # install, or update to this program
+dist/claude-bridge setup remove --apply   # take it out of Claude's settings
 ```
 
-`--apply` copies `src/` to `~/.claude-bridge/app/<version>-<hash>/`, makes it current and writes three launchers in `~/.claude-bridge/bin/`. Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` to `~/.claude-bridge/backups/` and points them at the launchers: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the bridge's own folder. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
+`--apply` puts the program in `~/.claude-bridge/bin/`. A copy that running sessions still use cannot be overwritten on Windows, so it is first moved to `bin/old/` (removed by a later update once free). Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` to `~/.claude-bridge/backups/` and points them at the program: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings, keeping the files' key order, indent and line endings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the program. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
+
+### From the Node version
+
+The first version was written for Node.js (`src/`, `scripts/setup.js`, still here for now). `setup --apply` replaces its hooks and MCP entry instead of adding a second set. Sessions that started before keep their Node server until they restart; both versions share `bridge.db`, so they work together meanwhile (a test checks it). Going back: `claude-bridge setup remove --apply`, then `node scripts/setup.js --apply`.
 
 ## Look from a terminal
 
 ```
-node ~/.claude-bridge/bin/bridge.mjs who | claims | notes | note <name> | messages [count] | handoffs | doctor
+~/.claude-bridge/bin/claude-bridge who | claims | notes | note <name> | messages [count] | handoffs | doctor
 ```
 
 ## Tests
 
 ```
-npm test
+go test ./...
 ```
 
-They cover the storage (messages, receipts, notes, claims, handoffs, wake-up limits, housekeeping, upgrade of an older file), eight processes writing at once, two server processes on two accounts talking MCP, the hooks, identity, and the settings merge.
+They cover the storage (messages, receipts, notes, claims, handoffs, wake-up limits, housekeeping, upgrade of an older file), eight processes writing at once, two server processes on two accounts talking MCP, a Node and a Go server on one storage file, the hooks, identity, read_session, the settings merge and the setup itself in a folder of its own. `npm test` runs the Node version's tests while it is here.
