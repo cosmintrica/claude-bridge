@@ -1,11 +1,11 @@
-// The hooks: the edit guard, the unread notice, and the background wait that
-// wakes an idle session.
+// The hooks: joining the bridge, what a session learns at start, the unread
+// notice, the edit guard, and the background wait that wakes an idle session.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { pathResource } from '../src/resources.js';
+import { pathResource, taskResource } from '../src/resources.js';
 import { openStore } from '../src/store.js';
 import { fakeRepoWithWorktree, join, tempDir } from './helpers.js';
 
@@ -26,9 +26,15 @@ function hook(mode, input, env) {
 function setup() {
   const home = tempDir();
   const s = openStore(path.join(home, 'bridge.db'));
-  const a = join(s, 'local_a1', 'Alpha', 'alpha@', Date.now(), { sessionId: 'sid-a', pid: process.pid });
-  const b = join(s, 'local_b2', 'Beta', 'beta@', Date.now(), { sessionId: 'sid-b', pid: process.pid });
-  return { home, s, a, b, env: { CLAUDE_BRIDGE_HOME: home, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_PID: String(process.pid) } };
+  const a = join(s, 'local_a1', 'Alpha', 'alpha@', Date.now(), { sessionId: 'sid-a', pid: process.pid, via: 'mcp' });
+  const b = join(s, 'local_b2', 'Beta', 'beta@', Date.now(), { sessionId: 'sid-b', pid: process.pid, via: 'mcp' });
+  const env = {
+    CLAUDE_BRIDGE_HOME: home,
+    CLAUDE_CONFIG_DIR: path.join(home, 'claude-config'),
+    CLAUDE_CODE_ENTRYPOINT: 'claude-desktop',
+    CLAUDE_PID: String(process.pid),
+  };
+  return { home, s, a, b, env };
 }
 
 test('guard: refuses to edit a file another active session claimed, allows its owner', async () => {
@@ -49,13 +55,30 @@ test('guard: refuses to edit a file another active session claimed, allows its o
   s.close();
 });
 
-test('prompt: mentions unread messages, stays silent otherwise', async () => {
+test('start: the session learns who it is, who else works, open handoffs and unread messages', async () => {
   const { s, a, b, env } = setup();
-  const quiet = await hook('prompt', { session_id: 'sid-b' }, env).done;
-  assert.deepEqual([quiet.code, quiet.stdout], [0, '']);
+  s.setStatus(a.key, 'Checkout form');
+  s.claim({ owner: a, items: [taskResource('push main')] });
+  s.createHandoff({ from: a, title: 'Search page tests', body: 'Next: finish them' });
   s.send({ from: a, to: b, body: 'hello' });
-  const loud = await hook('prompt', { session_id: 'sid-b' }, env).done;
-  assert.match(JSON.parse(loud.stdout).hookSpecificOutput.additionalContext, /1 unread message from other Claude sessions \(Alpha \[a1\] \(alpha@\)\)/);
+  const r = await hook('start', { session_id: 'sid-b', hook_event_name: 'SessionStart', source: 'startup' }, env).done;
+  const text = JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+  assert.match(text, /^claude-bridge: you are Beta \[b2\] on beta@/);
+  assert.match(text, /- Alpha \[a1\] · alpha@ · demo · working on: Checkout form · claimed: push main/);
+  assert.match(text, /#1 "Search page tests" · from Alpha \[a1\] \(alpha@\)/);
+  assert.match(text, /You have 1 unread message/);
+  s.close();
+});
+
+test('a session the bridge never saw joins through any hook, without bridge tools', async () => {
+  const { s, a, env } = setup();
+  const r = await hook('prompt', { session_id: 'sid-new', cwd: tempDir() }, { ...env, CLAUDE_CODE_HOST_SESSION_ID: 'local_c3c3c3c3-0000' }).done;
+  assert.deepEqual([r.code, r.stdout], [0, '']);
+  const row = s.session('local_c3c3c3c3-0000');
+  assert.deepEqual([row.session_id, row.via, row.short], ['sid-new', 'hook', 'c3c3c3']);
+  s.send({ from: a, to: row, body: 'can you see this?' });
+  const notice = await hook('prompt', { session_id: 'sid-new' }, { ...env, CLAUDE_CODE_HOST_SESSION_ID: 'local_c3c3c3c3-0000' }).done;
+  assert.match(JSON.parse(notice.stdout).hookSpecificOutput.additionalContext, /1 unread message .* Read them with node .*cli\.js tool read_messages/);
   s.close();
 });
 
@@ -75,6 +98,18 @@ test('stop: waits in the background and wakes the session when a direct message 
   s.close();
 });
 
+test('stop: a session without bridge tools is told how to answer from its terminal', async () => {
+  const { s, a, env } = setup();
+  const c = join(s, 'local_c3', 'Gamma', 'gamma@', Date.now(), { sessionId: 'sid-c', pid: process.pid, via: 'hook' });
+  const waiter = hook('stop', { session_id: 'sid-c' }, env);
+  await new Promise((r) => setTimeout(r, 1200));
+  s.send({ from: a, to: c, body: 'ping' });
+  const r = await waiter.done;
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /no bridge tools .* node .*cli\.js tool read_messages ; answer with: node .*cli\.js tool send_message to=<id>/);
+  s.close();
+});
+
 test('stop: a newer wait replaces the older one; a message to everyone wakes no one', async () => {
   const { s, a, env } = setup();
   const first = hook('stop', { session_id: 'sid-b' }, env);
@@ -88,12 +123,10 @@ test('stop: a newer wait replaces the older one; a message to everyone wakes no 
   s.close();
 });
 
-test('stop: does nothing in headless runs, for unknown sessions, or once the session is gone', async () => {
+test('stop: does nothing in headless runs, and ends once the session is gone', async () => {
   const { s, env } = setup();
   const headless = await hook('stop', { session_id: 'sid-b' }, { ...env, CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' }).done;
   assert.equal(headless.code, 0);
-  const stranger = await hook('stop', { session_id: 'nobody' }, env).done;
-  assert.equal(stranger.code, 0);
   const t0 = Date.now();
   const gone = await hook('stop', { session_id: 'sid-b' }, { ...env, CLAUDE_PID: '999999' }).done;
   assert.equal(gone.code, 0);

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { pathResource, taskResource } from '../src/resources.js';
-import { BridgeError, LIVE_MS, MAX_MESSAGE, WAKE_GAP_MS, openStore } from '../src/store.js';
+import { BridgeError, KEEP_DAYS, LIVE_MS, MAX_MESSAGE, MAX_WAKES_PER_HOUR, SCHEMA_VERSION, WAKE_GAP_MS, openStore } from '../src/store.js';
 import { fakeRepoWithWorktree, join, tempDb } from './helpers.js';
 
 test('a direct message waits until it is read, once, and survives a restart', () => {
@@ -187,4 +187,121 @@ test('the same file in two worktrees of one repository is one claim', () => {
   if (process.platform === 'win32') {
     assert.equal(pathResource('SRC\\App.js', main).resource, inMain.resource, 'Windows paths ignore case and slashes');
   }
+});
+
+test('a storage file from the first version is upgraded in place, and keeps its data', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const file = tempDb();
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE sessions (key TEXT PRIMARY KEY, short TEXT NOT NULL, session_id TEXT, name TEXT, account TEXT, entrypoint TEXT, cwd TEXT, project TEXT, pid INTEGER,
+    first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, closed_at INTEGER, status TEXT, status_at INTEGER, last_wake_at INTEGER, waiter_pid INTEGER);
+    INSERT INTO sessions (key, short, name, first_seen, last_seen) VALUES ('local_old', 'old', 'Old one', 1, 1);`);
+  old.close();
+  const s = openStore(file);
+  assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+  assert.equal(s.session('local_old').name, 'Old one');
+  assert.equal(s.session('local_old').via, null);
+  assert.deepEqual(s.listHandoffs(), []);
+  s.close();
+  const again = openStore(file); // a second open finds nothing to do
+  assert.equal(again.session('local_old').name, 'Old one');
+  again.close();
+});
+
+test('how a session reaches the bridge: its own tools beat the terminal command, which beats a hook', () => {
+  const s = openStore(tempDb());
+  const viaOf = () => s.session('local_v').via;
+  join(s, 'local_v', 'V', 'v@', Date.now(), { via: 'hook' });
+  assert.equal(viaOf(), 'hook');
+  join(s, 'local_v', 'V', 'v@', Date.now(), { via: 'terminal' });
+  assert.equal(viaOf(), 'terminal');
+  join(s, 'local_v', 'V', 'v@', Date.now(), { via: 'hook' });
+  assert.equal(viaOf(), 'terminal', 'a hook does not take it back');
+  join(s, 'local_v', 'V', 'v@', Date.now(), { via: 'mcp' });
+  join(s, 'local_v', 'V', 'unknown', Date.now(), { via: 'terminal' });
+  assert.deepEqual([viaOf(), s.session('local_v').account], ['mcp', 'v@'], 'and an unknown account does not hide a known one');
+  s.close();
+});
+
+test('handoffs: open, taken once with the claims, cancelled only by their author', () => {
+  const s = openStore(tempDb());
+  const t0 = Date.now();
+  const a = join(s, 'local_a', 'Alpha', 'alpha@', t0);
+  const b = join(s, 'local_b', 'Beta', 'beta@', t0);
+  const c = join(s, 'local_c', 'Gamma', 'gamma@', t0);
+  const { main } = fakeRepoWithWorktree();
+  const file = pathResource('src/app.js', main);
+  s.claim({ owner: a, items: [file, taskResource('release notes')] }, t0);
+  const id = s.createHandoff({ from: a, title: 'Checkout form', body: 'Done: layout\nNext: tests', forAccount: 'beta@', cwd: main, branch: 'feature/x', head: 'abc1234' }, t0);
+  assert.deepEqual(s.listHandoffs().map((h) => [h.id, h.status, h.for_account]), [[id, 'open', 'beta@']]);
+  assert.throws(() => s.takeHandoff({ id, taker: a }), /your own/);
+  assert.throws(() => s.cancelHandoff({ id, by: b }), /only it can cancel/);
+
+  const r = s.takeHandoff({ id, taker: b }, t0 + 1000);
+  assert.deepEqual(r.moved.map((i) => i.label), [file.label, 'release notes']);
+  assert.deepEqual(s.claimsOf(b.key).map((c) => c.label), [file.label, 'release notes']);
+  assert.deepEqual(s.claimsOf(a.key), []);
+  assert.throws(() => s.takeHandoff({ id, taker: c }), /already taken by Beta \[b\]/);
+  assert.deepEqual(s.listHandoffs(), [], 'no longer open');
+  assert.equal(s.listHandoffs({ all: true })[0].taken_by, 'local_b');
+
+  const id2 = s.createHandoff({ from: b, title: 'Second', body: 'Next: x' });
+  assert.equal(s.cancelHandoff({ id: id2, by: b }).id, id2);
+  assert.throws(() => s.takeHandoff({ id: id2, taker: c }), /cancelled/);
+  assert.throws(() => s.takeHandoff({ id: 999, taker: c }), /no handoff #999/);
+  assert.throws(() => s.createHandoff({ from: a, title: ' ', body: 'x' }), /title/);
+  s.close();
+});
+
+test('a handoff whose author closed: its files are claimed afresh, unless someone took them meanwhile', () => {
+  const s = openStore(tempDb());
+  const t0 = Date.now();
+  const a = join(s, 'local_a', 'Alpha', 'alpha@', t0);
+  const b = join(s, 'local_b', 'Beta', 'beta@', t0);
+  const c = join(s, 'local_c', 'Gamma', 'gamma@', t0);
+  s.claim({ owner: a, items: [taskResource('one'), taskResource('two')] }, t0);
+  const id = s.createHandoff({ from: a, title: 'Two tasks', body: 'Next: both' }, t0);
+  s.closeSession(a.key, t0); // its claims end with it
+  s.claim({ owner: c, items: [taskResource('two')] }, t0);
+  const r = s.takeHandoff({ id, taker: b }, t0);
+  assert.deepEqual([r.moved.length, r.claimed.length, r.conflicts.length], [0, 0, 1], 'all or nothing, and the clash is reported');
+  assert.deepEqual(s.claimsOf(b.key), []);
+  s.close();
+});
+
+test('wake-ups stop for the hour after too many, while messages still arrive', () => {
+  const s = openStore(tempDb());
+  const t0 = Date.now();
+  const a = join(s, 'local_a', 'Alpha', 'alpha@', t0);
+  const b = join(s, 'local_b', 'Beta', 'beta@', t0);
+  let woken = 0;
+  for (let i = 0; i < MAX_WAKES_PER_HOUR + 5; i++) {
+    const at = t0 + i * (WAKE_GAP_MS + 1);
+    s.send({ from: a, to: b, body: `ping ${i}` }, at);
+    if (s.takeWake(b.key, at).length) woken++;
+  }
+  assert.equal(woken, MAX_WAKES_PER_HOUR);
+  assert.equal(s.unreadCount(b.key), MAX_WAKES_PER_HOUR + 5, 'every message is still there');
+  s.close();
+});
+
+test('housekeeping drops old messages, finished handoffs and long-gone sessions, at most every 6 hours', () => {
+  const s = openStore(tempDb());
+  const day = 24 * 3600_000;
+  const now = Date.now();
+  const old = now - (KEEP_DAYS + 1) * day;
+  const a = join(s, 'local_a', 'Alpha', 'alpha@', old);
+  const b = join(s, 'local_b', 'Beta', 'beta@', now);
+  s.send({ from: a, to: b, body: 'old' }, old);
+  s.send({ from: b, to: a, body: 'new' }, now);
+  const h = s.createHandoff({ from: a, title: 'Old', body: 'Next: x' }, old);
+  s.cancelHandoff({ id: h, by: a }, old);
+  s.writeNote({ name: 'keep me', text: 'notes stay', by: 'Alpha' }, old);
+  assert.equal(s.tidy(now), true);
+  assert.deepEqual(s.st('SELECT body FROM messages').all().map((m) => m.body), ['new']);
+  assert.deepEqual(s.listHandoffs({ all: true }), []);
+  assert.equal(s.session('local_a'), null);
+  assert.ok(s.readNote('keep me'));
+  assert.equal(s.tidy(now + 1000), false, 'not again so soon');
+  s.close();
 });

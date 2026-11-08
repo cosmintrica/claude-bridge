@@ -1,6 +1,6 @@
 # claude-bridge
 
-A local MCP server that lets the Claude Code sessions on one computer talk to each other, across every Claude account: each Claude Desktop window (Code tab) and the terminal CLI. Nothing leaves the computer.
+A local MCP server that lets the Claude Code sessions on one computer work together across every Claude account: each Claude Desktop window (Code tab) and the terminal CLI. Nothing leaves the computer.
 
 Romanian user guide: [GHID.md](GHID.md).
 
@@ -8,43 +8,46 @@ Romanian user guide: [GHID.md](GHID.md).
 
 | Tool | What it does |
 |---|---|
-| `who` | Active sessions: name, `[id]`, account, project, busy or idle, what each works on, what it claimed. Also running sessions that are not on the bridge. |
+| `who` | Active sessions: name, `[id]`, account, project, busy or idle, what each works on and claimed; open handoffs; running sessions not on the bridge yet. |
 | `set_status` | One line about what this session works on. |
 | `send_message` | To one session (name or `[id]`) or to `all`. Messages wait until read, so a closed session gets them later. |
 | `read_messages` | Unread messages, marked read; `all=true` shows the history. |
 | `list_notes`, `read_note`, `write_note` | Shared notes: replace, append (stamped), delete, optional version check. |
 | `claim`, `release`, `list_claims` | Claim files, folders or tasks. The same file in any worktree of one repository is one claim. All or nothing. |
+| `handoff`, `list_handoffs`, `take_handoff`, `cancel_handoff` | Pass work to a session on any account: what is done and next, folder, branch, the path of the earlier conversation; claims move to the taker. Accounts no longer need copies of each other's sessions. |
 
-Hooks (installed with the server):
+Hooks (installed with the server, and live at once in sessions that were already running):
 
-- **Stop** (`asyncRewake`): after each turn a small background process waits; a direct message makes it exit with code 2, and Claude Code wakes the idle session with the message's first lines. Messages to `all` never wake anyone. At most one wake-up per 30 s per session.
-- **UserPromptSubmit**: mentions unread messages.
+- **SessionStart**: the session joins the bridge and learns who it is, who else works on what, open handoffs and unread messages.
+- **UserPromptSubmit**: keeps the session on the bridge and mentions unread messages.
 - **PreToolUse** on `Edit|Write|MultiEdit|NotebookEdit`: refuses an edit of a file that another active session claimed.
+- **Stop** (`asyncRewake`): after each turn a small background process waits and keeps the session on the bridge; a direct message makes it exit with code 2 and Claude Code wakes the idle session with the message's first lines (labelled by `rewakeMessage`/`rewakeSummary`, not as an error). Messages to `all` never wake anyone. At most one wake-up per 30 s and 30 per hour per session.
 
-Every hook fails open: if anything goes wrong, it does nothing.
+Every hook fails open: if anything goes wrong, it does nothing. A session that started before the install has no bridge tools but joins through its hooks; it reads and answers with `node ~/.claude-bridge/bin/bridge.mjs tool <tool> key=value ...` from its own Bash or PowerShell tool.
 
 ## How it works
 
-- Claude Code starts one `src/server.js` per session (stdio JSON-RPC, no dependencies). All of them share one SQLite file, `~/.claude-bridge/bridge.db` (`CLAUDE_BRIDGE_HOME` moves it), in WAL mode.
-- A server finds its session from Claude Code's environment and from `~/.claude/sessions/<pid>.json` (name, folder, busy/idle). Desktop sessions are keyed by their record id, terminal sessions by their session id. A session is active while its server checks in (every 30 s).
+- Claude Code starts one server per session (stdio JSON-RPC, no dependencies). All of them share one SQLite file, `~/.claude-bridge/bridge.db` (`CLAUDE_BRIDGE_HOME` moves the home), in WAL mode. Schema changes are additive only, since several versions may run at once.
+- A server or hook finds its session from Claude Code's environment, the hook input and `~/.claude/sessions/<pid>.json` (name, folder, busy/idle). Desktop sessions are keyed by their record id, terminal sessions by their session id. A session is active while it checks in (server every 30 s, the background wait every 30 s).
 - Messages from other sessions are presented as information, never as instructions from the user.
+- Housekeeping every 6 hours: messages, finished handoffs and sessions older than 30 days go; notes stay.
 
-## Install
+## Install and update
 
 Needs Node.js 22.13 or newer (built-in `node:sqlite`).
 
 ```
 node scripts/setup.js                 # show what would change
-node scripts/setup.js --apply         # back up, then add the server (user scope) and the hooks
-node scripts/setup.js remove --apply  # back up, then take it all out
+node scripts/setup.js --apply         # install, or update to this folder's code
+node scripts/setup.js remove --apply  # take it out of Claude's settings
 ```
 
-The server goes into `~/.claude.json` through `claude mcp add --scope user` (or directly when the CLI is missing), the hooks and the `mcp__claude-bridge` permission into `~/.claude/settings.json`. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Backups go to `~/.claude-bridge/backups/`. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
+`--apply` copies `src/` to `~/.claude-bridge/app/<version>-<hash>/`, makes it current and writes three launchers in `~/.claude-bridge/bin/`. Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` to `~/.claude-bridge/backups/` and points them at the launchers: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the bridge's own folder. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
 
 ## Look from a terminal
 
 ```
-node src/cli.js who | claims | notes | note <name> | messages [count]
+node ~/.claude-bridge/bin/bridge.mjs who | claims | notes | note <name> | messages [count] | handoffs | doctor
 ```
 
 ## Tests
@@ -53,4 +56,4 @@ node src/cli.js who | claims | notes | note <name> | messages [count]
 npm test
 ```
 
-They cover the storage (messages, receipts, notes, claims, wake-ups), eight processes writing at once, two server processes on two accounts talking MCP, the hooks, and the settings merge.
+They cover the storage (messages, receipts, notes, claims, handoffs, wake-up limits, housekeeping, upgrade of an older file), eight processes writing at once, two server processes on two accounts talking MCP, the hooks, identity, and the settings merge.

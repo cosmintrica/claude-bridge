@@ -34,3 +34,10 @@ test('a terminal session: its session id as key, the CLI sign-in as account', ()
   const self = detectSelf({ CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_ENTRYPOINT: 'cli' }, 99);
   assert.deepEqual([self.key, self.short, self.account, self.entrypoint], ['c0ffee00-1111', 'c0ffee', 'terminal@', 'cli']);
 });
+
+test('a hook, whose parent is a shell, finds its session by the id in its input', () => {
+  const work = tempDir();
+  const dir = configWith({ pid: process.pid, sessionId: 'sid-hook', hostSessionId: 'local_feedbeef-0000', name: 'Hooked', cwd: work }, null);
+  const self = detectSelf({ CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_USER_EMAIL: 'work@example.test' }, 1, { sessionId: 'sid-hook' });
+  assert.deepEqual([self.key, self.name, self.pid, self.cwd], ['local_feedbeef-0000', 'Hooked', process.pid, work]);
+});

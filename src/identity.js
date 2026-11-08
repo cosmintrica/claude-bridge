@@ -1,6 +1,8 @@
 // Who is this bridge process talking for? Claude Code starts one bridge
 // process per session and passes its own details in the environment; the
 // session's record in ~/.claude/sessions/<pid>.json adds the name and state.
+// Hooks also pass the session id, folder and transcript on stdin.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,14 +75,37 @@ export function entrypointLabel(entrypoint) {
   return entrypoint || '?';
 }
 
-export function detectSelf(env = process.env, ppid = process.ppid) {
+// Claude Code keeps a conversation in ~/.claude/projects/<folder with every
+// other character as "-">/<session id>.jsonl.
+export function transcriptPathFor(cwd, sessionId, env = process.env) {
+  if (!cwd || !sessionId) return null;
+  const file = path.join(claudeConfigDir(env), 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
+  return fs.existsSync(file) ? file : null;
+}
+
+// Branch and commit of a folder, for handoffs. Empty when it is not a repository.
+export function gitState(cwd) {
+  const git = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
+  try {
+    return { branch: git('rev-parse', '--abbrev-ref', 'HEAD'), head: git('rev-parse', '--short', 'HEAD'), dirty: git('status', '--porcelain').length > 0 };
+  } catch {
+    return { branch: null, head: null, dirty: false };
+  }
+}
+
+// hint: what a hook knows from its input (session id, folder, transcript).
+export function detectSelf(env = process.env, ppid = process.ppid, hint = {}) {
   const pid = Number(env.CLAUDE_PID) || ppid;
-  const rec = readSessionRecord(pid, env) || {};
-  const sessionId = env.CLAUDE_CODE_SESSION_ID || rec.sessionId || null;
+  let rec = readSessionRecord(pid, env);
+  if (hint.sessionId && rec?.sessionId !== hint.sessionId) {
+    rec = runningSessionRecords(env).find((r) => r.sessionId === hint.sessionId) || rec;
+  }
+  rec = rec || {};
+  const sessionId = hint.sessionId || rec.sessionId || env.CLAUDE_CODE_SESSION_ID || null;
   const host = env.CLAUDE_CODE_HOST_SESSION_ID || rec.hostSessionId || null;
   // Desktop sessions keep their record id (local_...) across restarts.
   const key = env.CLAUDE_BRIDGE_SESSION || host || sessionId || `pid-${pid}`;
-  const cwd = rec.cwd || process.cwd();
+  const cwd = rec.cwd || hint.cwd || process.cwd();
   const entrypoint = env.CLAUDE_CODE_ENTRYPOINT || rec.entrypoint || null;
   return {
     key,
@@ -91,6 +116,7 @@ export function detectSelf(env = process.env, ppid = process.ppid) {
     entrypoint,
     cwd,
     project: projectLabel(cwd),
-    pid,
+    pid: rec.pid || pid,
+    transcriptPath: hint.transcriptPath || transcriptPathFor(cwd, sessionId, env),
   };
 }

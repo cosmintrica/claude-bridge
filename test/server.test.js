@@ -18,7 +18,7 @@ test('two sessions on two accounts: who, a message, a shared note, a claim', asy
     assert.equal(odd.result.protocolVersion, '2025-06-18', 'an unknown version gets the one we speak');
 
     const tools = (await a.request('tools/list')).result.tools.map((t) => t.name);
-    assert.deepEqual(tools, ['who', 'set_status', 'send_message', 'read_messages', 'list_notes', 'read_note', 'write_note', 'claim', 'release', 'list_claims']);
+    assert.deepEqual(tools, ['who', 'set_status', 'send_message', 'read_messages', 'list_notes', 'read_note', 'write_note', 'claim', 'release', 'list_claims', 'handoff', 'list_handoffs', 'take_handoff', 'cancel_handoff']);
     assert.deepEqual((await a.request('ping')).result, {});
     assert.equal((await a.request('no/such')).error.code, -32601);
 
@@ -48,13 +48,25 @@ test('two sessions on two accounts: who, a message, a shared note, a claim', asy
     const sendAll = await a.tool('send_message', { to: 'all', text: 'Everyone: tests at 12:00' });
     assert.match(sendAll, /Sent to everyone .* 1 other active session will see it/);
 
+    // A handoff: Beta passes its work (and its claim) to a session on another account.
+    const offered = await b.tool('handoff', { title: 'Forum editor', done: 'The form', next: 'Tests, then the docs', for_account: 'alpha@', to: '111100' });
+    assert.match(offered, /^Handoff #1 is open for alpha@, offered to Alpha session \[111100\]\. Any session continues it with take_handoff 1/);
+    assert.match(offered, /Your 1 claim moves to whoever takes it\./);
+    assert.match(await a.tool('list_handoffs'), /#1 "Forum editor" · from Beta session \[222200\] \(beta@\)/);
+    const taken = await a.tool('take_handoff', { id: 1 });
+    assert.ok(taken.startsWith('Handoff #1: Forum editor\nFrom Beta session [222200] (beta@)'), taken);
+    assert.ok(taken.includes('Done: The form\n\nNext: Tests, then the docs'), taken);
+    assert.match(taken, /Now claimed by you: .*src\/forum\.js\./);
+    assert.match(await a.tool('list_claims'), /src\/forum\.js · Alpha session \[111100\]/);
+    assert.match(await b.tool('read_messages'), /I took your handoff #1 "Forum editor"/);
+    assert.match(await b.tool('take_handoff', { id: 1 }), /already taken by Alpha session/);
+
     const bad = await a.request('tools/call', { name: 'read_note', arguments: { name: 'missing' } });
     assert.equal(bad.result.isError, true);
 
     await b.close();
     assert.doesNotMatch(await a.tool('who'), /Beta session/, 'a closed session leaves the list');
     assert.match(await a.tool('who', { include_closed: true }), /Beta session \[222200\] · beta@ · Desktop · .* · closed \d\d:\d\d/);
-    assert.match(await a.tool('claim', { files: ['src/forum.js'] }), /^Claimed/, 'its claims ended with it');
     assert.match(await a.tool('send_message', { to: '222200', text: 'For when you are back.' }), /not running now/);
   } finally {
     await Promise.all([a.close(), b.child.exitCode === null ? b.close() : null]);

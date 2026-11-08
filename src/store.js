@@ -1,5 +1,7 @@
 // claude-bridge storage: one SQLite file shared by every session's bridge
 // process and by the hooks. WAL mode plus a busy timeout keep many writers safe.
+// Several versions of the bridge may run at once (a session keeps the version
+// it started with), so schema changes are only ever additive.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,8 +9,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 export const LIVE_MS = 2 * 60_000; // a session is active if it checked in within 2 minutes
 export const WAKE_GAP_MS = 30_000; // at most one wake-up every 30 s per session
+export const MAX_WAKES_PER_HOUR = 30; // a circuit breaker for sessions that keep answering each other
 export const MAX_MESSAGE = 20_000; // characters
 export const MAX_NOTE = 200_000; // characters
+export const KEEP_DAYS = 30; // old messages, closed sessions and finished handoffs go after this
 
 export class BridgeError extends Error {}
 
@@ -35,7 +39,7 @@ export function stamp(ms, { date = false, now = Date.now() } = {}) {
   return !date && d.toDateString() === new Date(now).toDateString() ? hm : `${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`;
 }
 
-const SCHEMA = `
+const SCHEMA_V1 = `
 CREATE TABLE IF NOT EXISTS sessions (
   key TEXT PRIMARY KEY,
   short TEXT NOT NULL,
@@ -92,6 +96,56 @@ CREATE TABLE IF NOT EXISTS claims (
 );
 `;
 
+// v2: how a session reaches the bridge (mcp, terminal or hook), its transcript,
+// handoffs between sessions, and a small key/value table for housekeeping.
+const V2_COLUMNS = [
+  ['via', 'TEXT'],
+  ['transcript_path', 'TEXT'],
+];
+const SCHEMA_V2 = `
+CREATE TABLE IF NOT EXISTS handoffs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at INTEGER NOT NULL,
+  from_key TEXT NOT NULL,
+  from_label TEXT NOT NULL,
+  from_account TEXT,
+  for_account TEXT,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  cwd TEXT,
+  project TEXT,
+  branch TEXT,
+  head TEXT,
+  transcript_path TEXT,
+  resources TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open',
+  taken_by TEXT,
+  taken_label TEXT,
+  taken_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+`;
+export const SCHEMA_VERSION = 2;
+
+function migrate(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version >= SCHEMA_VERSION) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (db.prepare('PRAGMA user_version').get().user_version < 2) {
+      const have = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+      for (const [name, type] of V2_COLUMNS) if (!have.has(name)) db.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${type}`);
+      db.exec(SCHEMA_V2);
+      db.exec('PRAGMA user_version = 2');
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    throw e;
+  }
+}
+
 export function openStore(file = dbPath()) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   // Several sessions can start at the same moment; the first open of a new
@@ -102,7 +156,8 @@ export function openStore(file = dbPath()) {
       db.exec('PRAGMA busy_timeout = 10000');
       if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
       db.exec('PRAGMA synchronous = NORMAL');
-      db.exec(SCHEMA);
+      db.exec(SCHEMA_V1);
+      migrate(db);
       return new Store(db);
     } catch (e) {
       if (attempt >= 5 || !/locked|busy/i.test(String(e.message))) throw e;
@@ -146,19 +201,34 @@ export class Store {
     this.db.close();
   }
 
+  meta(key) {
+    return this.st('SELECT value FROM meta WHERE key = ?').get(key)?.value ?? null;
+  }
+
+  setMeta(key, value) {
+    this.st('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+  }
+
   // ---- sessions ----
 
+  // via: how the session reaches the bridge. "mcp" (its own tools) beats
+  // "terminal" (the cli.js tool command), which beats "hook" (seen by a hook only).
   upsertSession(s, now = Date.now()) {
-    this.st(`INSERT INTO sessions (key, short, session_id, name, account, entrypoint, cwd, project, pid, first_seen, last_seen)
-      VALUES (:key, :short, :session_id, :name, :account, :entrypoint, :cwd, :project, :pid, :now, :now)
+    this.st(`INSERT INTO sessions (key, short, session_id, name, account, entrypoint, cwd, project, pid, first_seen, last_seen, via, transcript_path)
+      VALUES (:key, :short, :session_id, :name, :account, :entrypoint, :cwd, :project, :pid, :now, :now, :via, :transcript_path)
       ON CONFLICT(key) DO UPDATE SET
         session_id = COALESCE(excluded.session_id, session_id),
         name = COALESCE(excluded.name, name),
-        account = COALESCE(excluded.account, account),
+        account = CASE WHEN excluded.account IS NULL OR excluded.account = 'unknown' THEN COALESCE(account, excluded.account) ELSE excluded.account END,
         entrypoint = COALESCE(excluded.entrypoint, entrypoint),
         cwd = COALESCE(excluded.cwd, cwd),
         project = COALESCE(excluded.project, project),
         pid = COALESCE(excluded.pid, pid),
+        transcript_path = COALESCE(excluded.transcript_path, transcript_path),
+        via = CASE
+          WHEN excluded.via IS NULL THEN via
+          WHEN via IS NULL OR excluded.via = 'mcp' OR via = 'hook' THEN excluded.via
+          ELSE via END,
         last_seen = excluded.last_seen,
         closed_at = NULL`).run({
       key: s.key,
@@ -170,9 +240,15 @@ export class Store {
       cwd: s.cwd ?? null,
       project: s.project ?? null,
       pid: s.pid ?? null,
+      via: s.via ?? null,
+      transcript_path: s.transcriptPath ?? null,
       now,
     });
     return this.session(s.key);
+  }
+
+  touch(key, now = Date.now()) {
+    this.st('UPDATE sessions SET last_seen = ?, closed_at = NULL WHERE key = ?').run(now, key);
   }
 
   // A clean exit: the session leaves the active list and its claims end.
@@ -197,6 +273,10 @@ export class Store {
 
   listSessions({ since = 0 } = {}) {
     return this.st('SELECT * FROM sessions WHERE last_seen >= ? ORDER BY last_seen DESC').all(since);
+  }
+
+  liveSessions(now = Date.now()) {
+    return this.listSessions({ since: now - LIVE_MS }).filter((r) => this.isLive(r, now));
   }
 
   setStatus(key, text, now = Date.now()) {
@@ -293,7 +373,8 @@ export class Store {
   }
 
   // For the wake-up hook: direct messages that asked to wake the session and
-  // have not woken it yet. Each message wakes it once.
+  // have not woken it yet. Each message wakes it once; wake-ups keep a gap and
+  // stop for the hour after MAX_WAKES_PER_HOUR (the messages still arrive).
   takeWake(key, now = Date.now()) {
     const find = `SELECT m.* FROM messages m
       JOIN receipts r ON r.message_id = m.id AND r.session_key = :key
@@ -303,6 +384,8 @@ export class Store {
     return this.tx(() => {
       const me = this.session(key);
       if (!me || (me.last_wake_at && now - me.last_wake_at < WAKE_GAP_MS)) return [];
+      const lastHour = this.st('SELECT COUNT(DISTINCT woke_at) AS n FROM receipts WHERE session_key = ? AND woke_at >= ?').get(key, now - 3600_000).n;
+      if (lastHour >= MAX_WAKES_PER_HOUR) return [];
       const rows = this.st(find).all({ key });
       const mark = this.st('UPDATE receipts SET woke_at = ? WHERE message_id = ? AND session_key = ?');
       for (const m of rows) mark.run(now, m.id, key);
@@ -360,7 +443,7 @@ export class Store {
   // ---- claims ----
 
   // Claims of active sessions that overlap a resource. A folder claim
-  // ("path:...:dir/") covers everything under it.
+  // ("path:.../dir/") covers everything under it.
   conflicts(ownerKey, resource, now = Date.now()) {
     return this.st(`SELECT c.*, s.name AS owner_name, s.short AS owner_short, s.account AS owner_account
       FROM claims c JOIN sessions s ON s.key = c.owner_key
@@ -376,25 +459,31 @@ export class Store {
     });
   }
 
+  claimsOf(key, now = Date.now()) {
+    return this.st('SELECT * FROM claims WHERE owner_key = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at').all(key, now);
+  }
+
   // All or nothing: if an active session holds any of the items, nothing changes.
   claim({ owner, items, note = null, minutes = null }, now = Date.now()) {
     if (!items.length) throw new BridgeError('Name at least one file, folder or task.');
-    return this.tx(() => {
-      this.st('DELETE FROM claims WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now);
-      const conflicts = [];
-      for (const item of items) for (const claim of this.conflicts(owner.key, item.resource, now)) conflicts.push({ item, claim });
-      if (conflicts.length) return { ok: false, conflicts };
-      const expires = minutes ? now + minutes * 60_000 : null;
-      // A claim left by a session that stopped checking in is taken over.
-      const up = this.st(`INSERT INTO claims (resource, label, kind, owner_key, note, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(resource) DO UPDATE SET label = excluded.label, kind = excluded.kind,
-          note = COALESCE(excluded.note, CASE WHEN owner_key = excluded.owner_key THEN note END),
-          created_at = CASE WHEN owner_key = excluded.owner_key THEN created_at ELSE excluded.created_at END,
-          owner_key = excluded.owner_key, expires_at = excluded.expires_at`);
-      for (const item of items) up.run(item.resource, item.label, item.kind, owner.key, note ?? null, now, expires);
-      return { ok: true, items };
-    });
+    return this.tx(() => this.claimInTx({ owner, items, note, minutes }, now));
+  }
+
+  claimInTx({ owner, items, note = null, minutes = null }, now) {
+    this.st('DELETE FROM claims WHERE expires_at IS NOT NULL AND expires_at <= ?').run(now);
+    const conflicts = [];
+    for (const item of items) for (const claim of this.conflicts(owner.key, item.resource, now)) conflicts.push({ item, claim });
+    if (conflicts.length) return { ok: false, conflicts };
+    const expires = minutes ? now + minutes * 60_000 : null;
+    // A claim left by a session that stopped checking in is taken over.
+    const up = this.st(`INSERT INTO claims (resource, label, kind, owner_key, note, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(resource) DO UPDATE SET label = excluded.label, kind = excluded.kind,
+        note = COALESCE(excluded.note, CASE WHEN owner_key = excluded.owner_key THEN note END),
+        created_at = CASE WHEN owner_key = excluded.owner_key THEN created_at ELSE excluded.created_at END,
+        owner_key = excluded.owner_key, expires_at = excluded.expires_at`);
+    for (const item of items) up.run(item.resource, item.label, item.kind, owner.key, note ?? null, now, expires);
+    return { ok: true, items };
   }
 
   // Returns the claims that were removed. force: also other sessions' claims.
@@ -414,6 +503,97 @@ export class Store {
       FROM claims c JOIN sessions s ON s.key = c.owner_key
       WHERE s.closed_at IS NULL AND s.last_seen >= ? AND (c.expires_at IS NULL OR c.expires_at > ?)
       ORDER BY s.last_seen DESC, c.created_at`).all(now - LIVE_MS, now);
+  }
+
+  // ---- handoffs: a session passes its work to a session on any account ----
+
+  createHandoff({ from, title, body, forAccount = null, cwd = null, project = null, branch = null, head = null, transcriptPath = null }, now = Date.now()) {
+    const t = String(title ?? '').trim().replace(/\s+/g, ' ');
+    const b = String(body ?? '').trim();
+    if (!t || t.length > 120) throw new BridgeError('A handoff needs a title of 1 to 120 characters.');
+    if (!b) throw new BridgeError('Say what is done and what comes next.');
+    if (b.length > MAX_MESSAGE) throw new BridgeError(`The handoff has ${b.length} characters; the limit is ${MAX_MESSAGE}. Put the rest in a note and name it.`);
+    return this.tx(() => {
+      const resources = this.st('SELECT resource, label, kind FROM claims WHERE owner_key = ? AND (expires_at IS NULL OR expires_at > ?)').all(from.key, now);
+      const info = this.st(`INSERT INTO handoffs (created_at, from_key, from_label, from_account, for_account, title, body, cwd, project, branch, head, transcript_path, resources)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        now,
+        from.key,
+        label(from),
+        from.account ?? null,
+        forAccount ? String(forAccount).trim() || null : null,
+        t,
+        b,
+        cwd,
+        project,
+        branch,
+        head,
+        transcriptPath,
+        JSON.stringify(resources),
+      );
+      return Number(info.lastInsertRowid);
+    });
+  }
+
+  handoff(id) {
+    return this.st('SELECT * FROM handoffs WHERE id = ?').get(Number(id)) ?? null;
+  }
+
+  listHandoffs({ all = false } = {}) {
+    if (!all) return this.st("SELECT * FROM handoffs WHERE status = 'open' ORDER BY id").all();
+    return this.st('SELECT * FROM handoffs ORDER BY id DESC LIMIT 20').all().reverse();
+  }
+
+  // Marks the handoff taken and moves its files and tasks to the taker: from
+  // the first session if it still holds them, else claimed afresh.
+  takeHandoff({ id, taker }, now = Date.now()) {
+    return this.tx(() => {
+      const h = this.handoff(id);
+      if (!h) throw new BridgeError(`There is no handoff #${id}.`);
+      if (h.status === 'taken') throw new BridgeError(`Handoff #${id} was already taken by ${h.taken_label} at ${stamp(h.taken_at, { now })}.`);
+      if (h.status !== 'open') throw new BridgeError(`Handoff #${id} was cancelled.`);
+      if (h.from_key === taker.key) throw new BridgeError(`Handoff #${id} is your own; cancel_handoff takes it back.`);
+      this.st("UPDATE handoffs SET status = 'taken', taken_by = ?, taken_label = ?, taken_at = ? WHERE id = ?").run(taker.key, label(taker), now, h.id);
+      const items = JSON.parse(h.resources || '[]');
+      const moved = [];
+      const fresh = [];
+      for (const item of items) {
+        const r = this.st('UPDATE claims SET owner_key = ?, created_at = ? WHERE resource = ? AND owner_key = ?').run(taker.key, now, item.resource, h.from_key);
+        if (Number(r.changes)) moved.push(item);
+        else fresh.push(item);
+      }
+      const claimed = fresh.length ? this.claimInTx({ owner: taker, items: fresh, note: `handoff #${h.id}` }, now) : { ok: true };
+      return { handoff: { ...h, status: 'taken' }, moved, claimed: claimed.ok ? fresh : [], conflicts: claimed.ok ? [] : claimed.conflicts };
+    });
+  }
+
+  cancelHandoff({ id, by }, now = Date.now()) {
+    return this.tx(() => {
+      const h = this.handoff(id);
+      if (!h) throw new BridgeError(`There is no handoff #${id}.`);
+      if (h.from_key !== by.key) throw new BridgeError(`Handoff #${id} belongs to ${h.from_label}; only it can cancel it.`);
+      if (h.status !== 'open') throw new BridgeError(`Handoff #${id} is already ${h.status}.`);
+      this.st("UPDATE handoffs SET status = 'cancelled', taken_at = ? WHERE id = ?").run(now, h.id);
+      return h;
+    });
+  }
+
+  // ---- housekeeping ----
+
+  // At most every 6 hours: drop what is older than KEEP_DAYS and no longer
+  // needed. Notes and open handoffs stay.
+  tidy(now = Date.now()) {
+    const last = Number(this.meta('tidied_at') || 0);
+    if (now - last < 6 * 3600_000) return false;
+    const old = now - KEEP_DAYS * 24 * 3600_000;
+    this.tx(() => {
+      this.st('DELETE FROM receipts WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)').run(old);
+      this.st('DELETE FROM messages WHERE created_at < ?').run(old);
+      this.st("DELETE FROM handoffs WHERE status <> 'open' AND COALESCE(taken_at, created_at) < ?").run(old);
+      this.st('DELETE FROM sessions WHERE last_seen < ? AND key NOT IN (SELECT owner_key FROM claims)').run(old);
+      this.setMeta('tidied_at', now);
+    });
+    return true;
   }
 }
 
