@@ -175,15 +175,27 @@ func GitState(cwd string) GitInfo {
 // Hint is what a hook knows from its input (session id, folder, transcript).
 type Hint struct{ SessionID, Cwd, TranscriptPath string }
 
+// recordFits tells whether one of Claude Code's records is this session's own.
+func recordFits(rec *SessionRecord, host, sessionID string) bool {
+	return rec != nil && ((host != "" && rec.HostSessionID == host) || (sessionID != "" && rec.SessionID == sessionID))
+}
+
 func DetectSelf(env Env, ppid int64, hint Hint) SessionInput {
 	pid, _ := strconv.ParseInt(env["CLAUDE_PID"], 10, 64)
 	if pid == 0 {
 		pid = ppid
 	}
+	// CLAUDE_PID can belong to another session: a Claude window started from a
+	// session's shell hands that session's variables to all of its own sessions.
+	// So a record is used only when it is this session's own; otherwise the
+	// running sessions' records are searched for it.
+	wantSession := firstNonEmpty(hint.SessionID, env["CLAUDE_CODE_SESSION_ID"])
+	wantHost := env["CLAUDE_CODE_HOST_SESSION_ID"]
 	rec := ReadSessionRecord(pid, env)
-	if hint.SessionID != "" && (rec == nil || rec.SessionID != hint.SessionID) {
+	if (wantSession != "" || wantHost != "") && !recordFits(rec, wantHost, wantSession) {
+		rec = nil
 		for _, r := range RunningSessionRecords(env) {
-			if r.SessionID == hint.SessionID {
+			if recordFits(&r, wantHost, wantSession) {
 				found := r
 				rec = &found
 				break

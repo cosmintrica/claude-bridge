@@ -261,9 +261,11 @@ func hookWait(store *Store, env Env, me *Session, errOut io.Writer) int {
 	if store.SetWaiter(me.Key, pid) != nil {
 		return 0
 	}
-	sessionPid, _ := strconv.ParseInt(env["CLAUDE_PID"], 10, 64)
+	// The session's own process, as DetectSelf found it from Claude Code's
+	// record; CLAUDE_PID alone may name another session that is long gone.
+	sessionPid := me.Pid
 	if sessionPid == 0 {
-		sessionPid = me.Pid
+		sessionPid, _ = strconv.ParseInt(env["CLAUDE_PID"], 10, 64)
 	}
 	end := time.Now().Add(waitFor)
 	beat := time.Now()

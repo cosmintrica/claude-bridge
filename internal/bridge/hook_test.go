@@ -208,6 +208,23 @@ func TestStopANewerWaitReplacesTheOlderAMessageToEveryoneWakesNoOne(t *testing.T
 	second.wait(t)
 }
 
+// The 11-13 bug: CLAUDE_PID named a session that was gone, so the wait ended at
+// once and messages could not wake the session.
+func TestStopWaitsWithAClaudePidInheritedFromAnotherSession(t *testing.T) {
+	h := setupHooks(t)
+	defer h.s.Close()
+	sessions := filepath.Join(h.env["CLAUDE_CONFIG_DIR"], "sessions")
+	mustOK(t, os.MkdirAll(sessions, 0o755))
+	data, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": "sid-b", "hostSessionId": "local_b2", "name": "Beta"})
+	mustOK(t, os.WriteFile(filepath.Join(sessions, strconv.Itoa(os.Getpid())+".json"), data, 0o644))
+	waiter := hook(t, "stop", map[string]any{"session_id": "sid-b"}, withEnv(h.env, "CLAUDE_PID", "999999"))
+	time.Sleep(3 * time.Second)
+	eq(t, waiter.running(), true, "the session's own process runs, so it keeps waiting")
+	_, err := h.s.Send(h.a, h.b, "still there?", true, 0, NowMS())
+	mustOK(t, err)
+	eq(t, waiter.wait(t).code, 2)
+}
+
 func TestStopDoesNothingInHeadlessRunsAndEndsOnceTheSessionIsGone(t *testing.T) {
 	h := setupHooks(t)
 	defer h.s.Close()

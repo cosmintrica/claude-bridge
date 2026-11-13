@@ -44,6 +44,28 @@ func TestATerminalSessionItsSessionIDAsKeyTheCLISignInAsAccount(t *testing.T) {
 	eq(t, []string{self.Key, self.Short, self.Account, self.Entrypoint}, []string{"c0ffee00-1111", "c0ffee", "terminal@", "cli"})
 }
 
+// A Claude window started from a session's shell hands that session's
+// CLAUDE_PID to all of its own sessions; the 11-13 bug showed its name on them.
+func TestAClaudePidInheritedFromAnotherSessionGivesNeitherItsNameNorItsPid(t *testing.T) {
+	work := t.TempDir()
+	dir := t.TempDir()
+	mustOK(t, os.Mkdir(filepath.Join(dir, "sessions"), 0o755))
+	write := func(rec map[string]any) {
+		data, _ := json.Marshal(rec)
+		mustOK(t, os.WriteFile(filepath.Join(dir, "sessions", strconv.Itoa(rec["pid"].(int))+".json"), data, 0o644))
+	}
+	write(map[string]any{"pid": 5001, "sessionId": "other-sid", "hostSessionId": "local_0ther000-0000", "name": "Another window's session", "cwd": work})
+	write(map[string]any{"pid": os.Getpid(), "sessionId": "mine-sid", "hostSessionId": "local_m1ne0000-0000", "name": "My own session", "cwd": work})
+	env := Env{"CLAUDE_CONFIG_DIR": dir, "CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "CLAUDE_CODE_USER_EMAIL": "work@example.test",
+		"CLAUDE_PID": "5001", "CLAUDE_CODE_HOST_SESSION_ID": "local_m1ne0000-0000", "CLAUDE_CODE_SESSION_ID": "mine-sid"}
+	self := DetectSelf(env, 1, Hint{})
+	eq(t, []any{self.Key, self.Name, self.Pid}, []any{"local_m1ne0000-0000", "My own session", int64(os.Getpid())}, "the MCP server")
+	self = DetectSelf(env, 1, Hint{SessionID: "mine-sid"})
+	eq(t, []any{self.Name, self.Pid}, []any{"My own session", int64(os.Getpid())}, "a hook")
+	env["CLAUDE_CODE_HOST_SESSION_ID"], env["CLAUDE_CODE_SESSION_ID"] = "local_g0ne0000-0000", "gone-sid"
+	eq(t, DetectSelf(env, 1, Hint{}).Name, "", "no record of its own: no name rather than another session's")
+}
+
 func TestAHookWhoseParentIsAShellFindsItsSessionByTheIDInItsInput(t *testing.T) {
 	work := t.TempDir()
 	dir := configWith(t, map[string]any{"pid": os.Getpid(), "sessionId": "sid-hook", "hostSessionId": "local_feedbeef-0000", "name": "Hooked", "cwd": work}, "")
