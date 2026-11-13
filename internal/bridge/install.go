@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -103,6 +104,58 @@ func isBridgeHook(h any) bool {
 	return ok && reBridgeWord.MatchString(c) && (reNodeHook.MatchString(c) || reGoHook.MatchString(c))
 }
 
+// withoutBridgeHooks is an event's entries without the bridge's hooks; an
+// entry left with no hooks goes too. The entries are changed in place.
+func withoutBridgeHooks(entries []any) []any {
+	var kept []any
+	for _, e := range entries {
+		em, isObj := e.(*OMap)
+		var list []any
+		if isObj {
+			hv, _ := em.Get("hooks")
+			list, isObj = hv.([]any)
+		}
+		if !isObj {
+			kept = append(kept, e)
+			continue
+		}
+		var rest []any
+		for _, h := range list {
+			if !isBridgeHook(h) {
+				rest = append(rest, h)
+			}
+		}
+		if len(rest) == 0 {
+			continue
+		}
+		em.Set("hooks", rest)
+		kept = append(kept, em)
+	}
+	return kept
+}
+
+// bridgeEntryInPlace: the event already holds the bridge's entry, once, as it
+// should be (key order aside).
+func bridgeEntryInPlace(entries []any, want *OMap) bool {
+	found := 0
+	same := false
+	for _, e := range entries {
+		em, ok := e.(*OMap)
+		if !ok {
+			continue
+		}
+		hv, _ := em.Get("hooks")
+		list, _ := hv.([]any)
+		for _, h := range list {
+			if isBridgeHook(h) {
+				found++
+				same = len(list) == 1 && sameJSON(em, want)
+			}
+		}
+	}
+	return found == 1 && same
+}
+
 // WithoutBridge is the settings without any claude-bridge hook or permission.
 // Everything else stays as it was.
 func WithoutBridge(settings *OMap) *OMap {
@@ -115,31 +168,7 @@ func WithoutBridge(settings *OMap) *OMap {
 				if !ok {
 					continue
 				}
-				var kept []any
-				for _, e := range entries {
-					em, isObj := e.(*OMap)
-					var list []any
-					if isObj {
-						hv, _ := em.Get("hooks")
-						list, isObj = hv.([]any)
-					}
-					if !isObj {
-						kept = append(kept, e)
-						continue
-					}
-					var rest []any
-					for _, h := range list {
-						if !isBridgeHook(h) {
-							rest = append(rest, h)
-						}
-					}
-					if len(rest) == 0 {
-						continue
-					}
-					em.Set("hooks", rest)
-					kept = append(kept, em)
-				}
-				if len(kept) > 0 {
+				if kept := withoutBridgeHooks(entries); len(kept) > 0 {
 					hooks.Set(event, kept)
 				} else {
 					hooks.Delete(event)
@@ -175,19 +204,40 @@ func WithoutBridge(settings *OMap) *OMap {
 	return s
 }
 
+// WithBridge is the settings with the bridge's hooks and permission, changed
+// as little as possible: what is already right stays where it is, so a file
+// Claude Code wrote again in its own key order needs no change at all.
 func WithBridge(settings *OMap, p Paths) *OMap {
-	s := WithoutBridge(settings)
+	s := cloneJSON(settings).(*OMap)
 	hooks, _ := getOMap(s, "hooks")
 	if hooks == nil {
 		hooks = NewOMap()
 		s.Set("hooks", hooks)
 	}
 	want := BridgeHooks(p)
+	for _, event := range hooks.Keys() {
+		if _, ours := want.Get(event); ours {
+			continue
+		}
+		// A bridge hook under an event the bridge no longer uses goes.
+		ev, _ := hooks.Get(event)
+		if entries, ok := ev.([]any); ok {
+			if kept := withoutBridgeHooks(entries); len(kept) > 0 {
+				hooks.Set(event, kept)
+			} else {
+				hooks.Delete(event)
+			}
+		}
+	}
 	for _, event := range want.Keys() {
-		entry, _ := want.Get(event)
-		v, _ := hooks.Get(event)
-		list, _ := v.([]any)
-		hooks.Set(event, append(list, entry))
+		w, _ := want.Get(event)
+		entry := w.(*OMap)
+		ev, _ := hooks.Get(event)
+		entries, _ := ev.([]any)
+		if bridgeEntryInPlace(entries, entry) {
+			continue
+		}
+		hooks.Set(event, append(withoutBridgeHooks(entries), entry))
 	}
 	perms, _ := getOMap(s, "permissions")
 	if perms == nil {
@@ -196,6 +246,11 @@ func WithBridge(settings *OMap, p Paths) *OMap {
 	}
 	v, _ := perms.Get("allow")
 	allow, _ := v.([]any)
+	for _, x := range allow {
+		if x == Permission {
+			return s
+		}
+	}
 	perms.Set("allow", append(allow, Permission))
 	return s
 }
@@ -209,7 +264,45 @@ func getOMap(m *OMap, k string) (*OMap, bool) {
 	return o, ok
 }
 
-func sameJSON(a, b any) bool { return CompactJSON(a) == CompactJSON(b) }
+// sameJSON compares by meaning: the order of an object's keys does not count
+// (Claude Code writes its settings in its own order), the order of a list does.
+func sameJSON(a, b any) bool { return canonicalJSON(a) == canonicalJSON(b) }
+
+func canonicalJSON(v any) string {
+	var buf bytes.Buffer
+	writeCanonical(&buf, v)
+	return buf.String()
+}
+
+func writeCanonical(buf *bytes.Buffer, v any) {
+	switch x := v.(type) {
+	case *OMap:
+		keys := x.Keys()
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeJSONValue(buf, k)
+			buf.WriteByte(':')
+			val, _ := x.Get(k)
+			writeCanonical(buf, val)
+		}
+		buf.WriteByte('}')
+	case []any:
+		buf.WriteByte('[')
+		for i, e := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonical(buf, e)
+		}
+		buf.WriteByte(']')
+	default:
+		writeJSONValue(buf, x)
+	}
+}
 
 // ---- the setup itself ----
 

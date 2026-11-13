@@ -84,6 +84,37 @@ func TestRemoveGivesBackExactlyTheSettingsFromBeforeAlsoFromTheNodeVersion(t *te
 	}
 }
 
+// reversedDeep turns every object's keys around, as a program that writes the
+// file in its own order might.
+func reversedDeep(v any) any {
+	switch x := v.(type) {
+	case *OMap:
+		r := NewOMap()
+		keys := x.Keys()
+		for i := len(keys) - 1; i >= 0; i-- {
+			val, _ := x.Get(keys[i])
+			r.Set(keys[i], reversedDeep(val))
+		}
+		return r
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = reversedDeep(e)
+		}
+		return out
+	}
+	return v
+}
+
+// Claude Code writes its settings again in its own key order; an update then
+// has nothing to change (11-13: 0.4.1's update rewrote them for the order alone).
+func TestAnUpdateLeavesTheBridgeHooksAloneWhenClaudeReorderedTheFile(t *testing.T) {
+	p := PathsFor("/home/someone/.claude-bridge", "claude-bridge")
+	reordered := reversedDeep(WithBridge(parsed(t, theirsJSON), p)).(*OMap)
+	eq(t, CompactJSON(WithBridge(reordered, p)), CompactJSON(reordered), "nothing to change, so nothing moves")
+	eq(t, sameJSON(reordered, WithBridge(parsed(t, theirsJSON), p)), true, "the same settings, key order aside")
+}
+
 func TestCommandsCarryNoQuotesSoPowerShellGitBashAndShReadThemAlike(t *testing.T) {
 	w := PathsFor(`C:\Users\someone\.claude-bridge`, "claude-bridge.exe")
 	eq(t, HookCommand(w, "guard"), "C:/Users/someone/.claude-bridge/bin/claude-bridge.exe hook guard; exit $LASTEXITCODE")
@@ -168,16 +199,23 @@ func TestSetupInstallsOverTheNodeVersionAndRemovesCleanly(t *testing.T) {
 	backups, _ := os.ReadDir(filepath.Join(home, "backups"))
 	eq(t, len(backups), 1, "one backup of Claude's settings")
 
+	// Claude Code writes the file again in its own key order: the next update leaves it alone.
+	settingsFile := filepath.Join(config, "settings.json")
+	mustOK(t, writeJSONLike(settingsFile, reversedDeep(got).(*OMap)))
+	before, _ := os.ReadFile(settingsFile)
 	out.Reset()
 	eq(t, Setup([]string{"--apply"}, env, &out), 0, out.String())
 	match(t, out.String(), `program: already current`)
+	match(t, out.String(), `settings\.json: no change`)
+	after, _ := os.ReadFile(settingsFile)
+	eq(t, string(after), string(before), "the file is not written again")
 	backups, _ = os.ReadDir(filepath.Join(home, "backups"))
 	eq(t, len(backups), 1, "nothing to change: no new backup")
 
 	out.Reset()
 	eq(t, Setup([]string{"remove", "--apply"}, env, &out), 0, out.String())
-	got, _ = readOrdered(filepath.Join(config, "settings.json"))
-	eq(t, CompactJSON(got), `{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo their own"}]}]},"permissions":{"allow":["Bash(ls)"]}}`)
+	got, _ = readOrdered(settingsFile)
+	eq(t, sameJSON(got, parsed(t, `{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo their own"}]}]},"permissions":{"allow":["Bash(ls)"]}}`)), true, CompactJSON(got))
 	g, _ = readOrdered(filepath.Join(config, ".claude.json"))
 	eq(t, CompactJSON(path(t, g, "mcpServers")), `{"other":{"type":"stdio","command":"x"}}`)
 }
