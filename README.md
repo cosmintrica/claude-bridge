@@ -4,6 +4,23 @@ A local MCP server that lets the Claude Code sessions on one computer work toget
 
 Romanian user guide: [GHID.md](GHID.md).
 
+An independent project, not made by or affiliated with Anthropic.
+
+## Get it
+
+1. Download the program for your computer from [Releases](https://github.com/cosmintrica/claude-bridge/releases): `claude-bridge.exe` for Windows, `claude-bridge-mac-arm64` for Macs with Apple chips, `claude-bridge-mac-intel` for Intel Macs. Or build it yourself (see [Build](#build)).
+2. From the folder you downloaded it to, install it for every Claude Code session on the computer:
+   ```
+   claude-bridge setup            # shows what would change
+   claude-bridge setup --apply    # installs
+   ```
+   On a Mac, make the file runnable first (`chmod +x claude-bridge-mac-arm64`).
+3. Start a new Claude Code session, or send a message in one that is open: it joins the bridge by itself.
+
+To take it out: `claude-bridge setup remove --apply`. Windows is where it runs every day; the Mac builds come from the same code and are tested less.
+
+It pairs with [Claude Desktop Switcher](https://github.com/cosmintrica/claude-desktop-switcher), a fork of [OpenScz/claude-desktop-switcher](https://github.com/OpenScz/claude-desktop-switcher): it keeps several Claude accounts on one Windows computer, opens each in a window of its own and shows the bridge's sessions in the tray. The bridge works without it.
+
 ## What sessions get
 
 | Tool | What it does |
@@ -73,3 +90,7 @@ go test ./...
 ```
 
 They cover the storage (messages, receipts, notes, claims, handoffs, wake-up limits, housekeeping, upgrade of an older file), eight processes writing at once, two server processes on two accounts talking MCP, a Node and a Go server on one storage file, the hooks, identity, read_session, the settings merge and the setup itself in a folder of its own. `npm test` runs the Node version's tests while it is here.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
