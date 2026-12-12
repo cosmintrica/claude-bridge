@@ -1,6 +1,7 @@
-// claude-bridge MCP server. Claude Code starts one copy per session (stdio);
-// all copies share one SQLite file, so sessions from every Claude account on
-// this computer see the same messages, notes and claims. Nothing goes online.
+// claude-bridge MCP server. Claude Code starts one copy per session (stdio),
+// Codex its own ("serve --codex", codex.go); all copies share one SQLite file,
+// so sessions from every Claude account on this computer, and Codex threads,
+// see the same messages, notes and claims. Nothing goes online.
 // Protocol: JSON-RPC 2.0, one message per line on stdin/stdout.
 package bridge
 
@@ -38,18 +39,37 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
-// Serve runs the MCP server for one session until its input closes.
+// toolCall runs one tool: its name, arguments and the call's _meta.
+type toolCall func(name string, args, meta map[string]any) ToolResult
+
+// Serve runs the MCP server for one Claude Code session until its input closes.
 func Serve(env Env, in io.Reader, out io.Writer, errOut io.Writer) int {
+	return serve(env, in, out, errOut, false)
+}
+
+// ServeCodex runs the MCP server Codex starts; each call says which thread it comes from.
+func ServeCodex(env Env, in io.Reader, out io.Writer, errOut io.Writer) int {
+	return serve(env, in, out, errOut, true)
+}
+
+func serve(env Env, in io.Reader, out io.Writer, errOut io.Writer, codex bool) int {
 	store, err := OpenStore(DBPath(env))
 	if err != nil {
 		fmt.Fprintf(errOut, "claude-bridge could not open its storage: %v\n", err)
 		return 1
 	}
-	b, err := NewBridge(env, int64(os.Getppid()), store, "mcp")
-	if err != nil {
-		store.Close()
-		fmt.Fprintf(errOut, "claude-bridge could not open its storage: %v\n", err)
-		return 1
+	var b *Bridge
+	call, instructions := toolCall(func(name string, args, meta map[string]any) ToolResult {
+		return codexCall(env, store, name, args, meta)
+	}), CodexInstructions
+	if !codex {
+		if b, err = NewBridge(env, int64(os.Getppid()), store, "mcp"); err != nil {
+			store.Close()
+			fmt.Fprintf(errOut, "claude-bridge could not open its storage: %v\n", err)
+			return 1
+		}
+		call = func(name string, args, meta map[string]any) ToolResult { return b.Call(name, args) }
+		instructions = Instructions
 	}
 	lines := make(chan string)
 	go func() {
@@ -73,7 +93,9 @@ func Serve(env Env, in io.Reader, out io.Writer, errOut io.Writer) int {
 	enc.SetEscapeHTML(false)
 	write := func(v any) { enc.Encode(v) }
 	stop := func() int {
-		b.Close()
+		if b != nil {
+			b.Close()
+		}
 		store.Close()
 		return 0
 	}
@@ -81,6 +103,9 @@ func Serve(env Env, in io.Reader, out io.Writer, errOut io.Writer) int {
 	for {
 		select {
 		case <-ticker.C:
+			if b == nil {
+				continue // a Codex thread stays on the bridge through its hooks and calls
+			}
 			if err := b.Heartbeat(); err != nil {
 				fmt.Fprintf(errOut, "claude-bridge heartbeat failed: %v\n", err)
 			}
@@ -90,12 +115,12 @@ func Serve(env Env, in io.Reader, out io.Writer, errOut io.Writer) int {
 			if !ok {
 				return stop()
 			}
-			handleRPC(b, line, write)
+			handleRPC(line, write, call, instructions)
 		}
 	}
 }
 
-func handleRPC(b *Bridge, line string, write func(any)) {
+func handleRPC(line string, write func(any), call toolCall, instructions string) {
 	if jsTrim(line) == "" {
 		return
 	}
@@ -129,19 +154,20 @@ func handleRPC(b *Bridge, line string, write func(any)) {
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "claude-bridge", "version": Version},
-			"instructions":    Instructions,
+			"instructions":    instructions,
 		}
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": Tools}
+		result = map[string]any{"tools": ListedTools}
 	case "tools/call":
 		var p struct {
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
+			Meta      map[string]any `json:"_meta"`
 		}
 		json.Unmarshal(msg.Params, &p)
-		result = b.Call(p.Name, p.Arguments)
+		result = call(p.Name, p.Arguments, p.Meta)
 	default:
 		write(rpcResponse{JSONRPC: "2.0", ID: msg.ID, Error: &rpcError{-32601, "Method not found: " + msg.Method}})
 		return

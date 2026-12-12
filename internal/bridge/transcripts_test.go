@@ -141,7 +141,7 @@ func TestScreenshotsComeBackAsImages(t *testing.T) {
 func TestConversationsAreFoundOnDiskByDateTitleAndID(t *testing.T) {
 	config := t.TempDir()
 	file := writeConversation(t, config)
-	env := Env{"CLAUDE_CONFIG_DIR": config}
+	env := Env{"CLAUDE_CONFIG_DIR": config, "CODEX_HOME": filepath.Join(config, "no-codex")}
 	found := ListConversations(env, 1)
 	eq(t, len(found), 1)
 	eq(t, found[0].File, file)

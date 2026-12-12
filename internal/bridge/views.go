@@ -72,6 +72,8 @@ func describe(row *Session, claims map[string][]Claim, env Env, now int64) strin
 		} else {
 			parts = append(parts, "last seen "+Stamp(row.LastSeen, false, now))
 		}
+	} else if row.Entrypoint == CodexEntrypoint {
+		parts = append(parts, "last step "+Stamp(row.LastSeen, false, now))
 	} else if state := liveState(row, env); state != "" {
 		parts = append(parts, state)
 	}
@@ -96,7 +98,7 @@ func describe(row *Session, claims map[string][]Claim, env Env, now int64) strin
 }
 
 func outsideSessions(s *Store, env Env, now int64) ([]SessionRecord, error) {
-	rows, err := s.ListSessions(now - LiveMS)
+	rows, err := s.ListSessions(now - CodexLiveMS)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +119,7 @@ func outsideSessions(s *Store, env Env, now int64) ([]SessionRecord, error) {
 }
 
 func WhoText(s *Store, env Env, selfKey string, includeClosed bool, now int64) (string, error) {
-	since := now - LiveMS
+	since := now - CodexLiveMS
 	if includeClosed {
 		since = now - 24*3600_000
 	}
@@ -165,8 +167,13 @@ func WhoText(s *Store, env Env, selfKey string, includeClosed bool, now int64) (
 	if err != nil {
 		return "", err
 	}
+	codex := me != nil && me.Entrypoint == CodexEntrypoint
 	if len(outside) > 0 {
-		lines = append(lines, "", fmt.Sprintf("Running but not on the bridge yet (%d): they join at the end of their next turn. Until then the built-in SendMessage reaches them (it works across accounts on this computer).", len(outside)))
+		until := " Until then the built-in SendMessage reaches them (it works across accounts on this computer)."
+		if codex {
+			until = ""
+		}
+		lines = append(lines, "", fmt.Sprintf("Running but not on the bridge yet (%d): they join at the end of their next turn.%s", len(outside), until))
 		for _, rec := range outside {
 			folder := "?"
 			if rec.Cwd != "" {
@@ -182,7 +189,11 @@ func WhoText(s *Store, env Env, selfKey string, includeClosed bool, now int64) (
 	if len(open) > 0 {
 		lines = append(lines, "", HandoffsText(open, now))
 	}
-	lines = append(lines, "", "Live exchange with a running session: the built-in SendMessage to its name. What any session asked, ran, tested or saw: read_session.")
+	if codex {
+		lines = append(lines, "", "send_message reaches any of them by name or [id]; an idle Claude session wakes up for it. What any session asked, ran, tested or saw: read_session.")
+	} else {
+		lines = append(lines, "", "Live exchange with a running session: the built-in SendMessage to its name. What any session asked, ran, tested or saw: read_session.")
+	}
 	return strings.Join(lines, "\n"), nil
 }
 
@@ -392,6 +403,10 @@ func AwarenessText(s *Store, selfKey string, now int64) (string, error) {
 	if len(others) > 0 || len(open) > 0 {
 		lines = append(lines, "Before you change files, check they are not claimed by another session, and claim yours.")
 	}
-	lines = append(lines, "read_session shows what any session on this computer was asked, ran, tested, changed or saw; the built-in SendMessage reaches running sessions of every account.")
+	if me != nil && me.Entrypoint == CodexEntrypoint {
+		lines = append(lines, "read_session shows what any session on this computer was asked, ran, tested, changed or saw; send_message reaches any of them (an idle Claude session wakes up for it). Messages for you arrive at the end of your turn or with your user's next message.")
+	} else {
+		lines = append(lines, "read_session shows what any session on this computer was asked, ran, tested, changed or saw; the built-in SendMessage reaches running sessions of every account.")
+	}
 	return strings.Join(lines, "\n"), nil
 }

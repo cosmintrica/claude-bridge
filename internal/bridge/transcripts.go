@@ -1,5 +1,5 @@
 // Reads Claude Code conversations (~/.claude/projects/<folder>/<session>.jsonl),
-// so one session can understand another, on any account of this computer:
+// and Codex's (codex.go), so one session can understand another, on any account of this computer:
 // what it was asked and answered, the commands it ran and their results, the
 // tests, the files it changed, its screenshots and the messages it got.
 // Read only. Context Claude Code adds (instructions, e-mail, organization,
@@ -650,7 +650,7 @@ var views = map[string]func(events []*event, limit int) []string{
 			}
 			if len(t.replies) > 0 {
 				last := t.replies[len(t.replies)-1]
-				lines = append(lines, clock(last.At)+" Claude: "+oneLine(last.Text, 700))
+				lines = append(lines, clock(last.At)+" "+firstNonEmpty(last.From, "Claude")+": "+oneLine(last.Text, 700))
 			}
 			items = append(items, strings.Join(lines, "\n"))
 		}
@@ -814,7 +814,7 @@ func searchView(events []*event, query string, limit int) []string {
 		case "result":
 			label = "result of " + e.Name
 		case "reply":
-			label = "Claude"
+			label = firstNonEmpty(e.From, "Claude")
 		case "prompt":
 			label = "User"
 		}
@@ -859,12 +859,16 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	if want == "images" {
 		size = 24 * mb
 	}
+	read, kind := readEvents, "Session"
+	if isCodexRollout(file) {
+		read, kind = readCodexEvents, "Codex thread"
+	}
 	var events []*event
 	var info convInfo
 	var items []string
 	for {
 		var err error
-		if events, info, err = readEvents(file, size); err != nil {
+		if events, info, err = read(file, size); err != nil {
 			return Digest{}, err
 		}
 		enough := false
@@ -896,7 +900,7 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	if title == "" {
 		title = strings.TrimSuffix(filepath.Base(file), ".jsonl")
 	}
-	first := "Session \"" + title + "\""
+	first := kind + " \"" + title + "\""
 	if o.Account != "" {
 		first += " · " + o.Account
 	}
@@ -1054,10 +1058,7 @@ type Conversation struct {
 func ListConversations(env Env, days int) []Conversation {
 	root := ProjectsDir(env)
 	since := NowMS() - int64(days)*24*3600_000
-	dirs, err := os.ReadDir(root)
-	if err != nil {
-		return nil
-	}
+	dirs, _ := os.ReadDir(root)
 	var found []Conversation
 	for _, d := range dirs {
 		if !d.IsDir() {
@@ -1079,11 +1080,15 @@ func ListConversations(env Env, days int) []Conversation {
 			found = append(found, Conversation{File: file, SessionID: strings.TrimSuffix(f.Name(), ".jsonl"), Size: st.Size(), LastAt: st.ModTime().UnixMilli()})
 		}
 	}
+	found = append(found, codexConversations(env, since)...)
 	sort.SliceStable(found, func(i, j int) bool { return found[i].LastAt > found[j].LastAt })
 	return found
 }
 
 func WithInfo(c Conversation) Conversation {
+	if isCodexRollout(c.File) {
+		return codexInfo(c)
+	}
 	q := quickInfo(c.File)
 	c.Title = firstNonEmpty(q.Title, q.FirstPrompt)
 	c.Cwd, c.Branch = q.Cwd, q.Branch
@@ -1091,10 +1096,7 @@ func WithInfo(c Conversation) Conversation {
 }
 
 func FindConversationFile(sessionID string, env Env) string {
-	dirs, err := os.ReadDir(ProjectsDir(env))
-	if err != nil {
-		return ""
-	}
+	dirs, _ := os.ReadDir(ProjectsDir(env))
 	for _, d := range dirs {
 		if !d.IsDir() {
 			continue
@@ -1104,5 +1106,5 @@ func FindConversationFile(sessionID string, env Env) string {
 			return file
 		}
 	}
-	return ""
+	return findCodexRollout(env, sessionID)
 }

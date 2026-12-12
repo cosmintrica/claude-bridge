@@ -164,7 +164,7 @@ func TestAnUpdateMovesAProgramThatIsRunningAside(t *testing.T) {
 func TestSetupInstallsOverTheNodeVersionAndRemovesCleanly(t *testing.T) {
 	home := filepath.Join(t.TempDir(), ".claude-bridge") // the hooks are known by this name in their path
 	config := t.TempDir()
-	env := Env{"CLAUDE_BRIDGE_HOME": home, "CLAUDE_CONFIG_DIR": config, "CLAUDE_BRIDGE_NO_CLI": "1"}
+	env := Env{"CLAUDE_BRIDGE_HOME": home, "CLAUDE_CONFIG_DIR": config, "CLAUDE_BRIDGE_NO_CLI": "1", "CODEX_HOME": filepath.Join(config, "no-codex")}
 	nodeHook := func(mode string) string {
 		return "node --disable-warning=ExperimentalWarning " + fwd(home) + "/bin/hook.mjs " + mode + "; exit $LASTEXITCODE"
 	}

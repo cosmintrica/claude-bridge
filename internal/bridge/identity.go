@@ -127,6 +127,8 @@ func EntrypointLabel(entrypoint string) string {
 		return "terminal"
 	case "sdk-cli":
 		return "terminal (headless)"
+	case CodexEntrypoint:
+		return "Codex"
 	case "":
 		return "?"
 	}

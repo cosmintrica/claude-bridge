@@ -21,12 +21,16 @@ func TestMain(m *testing.M) {
 	switch os.Getenv("BRIDGE_TEST_MODE") {
 	case "serve":
 		os.Exit(Serve(OSEnv(), os.Stdin, os.Stdout, os.Stderr))
+	case "serve-codex":
+		os.Exit(ServeCodex(OSEnv(), os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		os.Exit(RunHook(os.Getenv("BRIDGE_TEST_HOOK"), OSEnv(), os.Stdin, os.Stdout, os.Stderr))
 	case "sleep":
 		time.Sleep(20 * time.Second)
 		os.Exit(0)
 	}
+	// The tests and the processes they start never read this computer's own Codex.
+	os.Setenv("CODEX_HOME", filepath.Join(os.TempDir(), "claude-bridge-tests-no-codex"))
 	os.Exit(m.Run())
 }
 

@@ -274,6 +274,12 @@ func Doctor(env Env) string {
 		}
 	}
 	check(allowed, "permission "+Permission)
+	if codex, err := planCodex(env, p, true); err != nil {
+		check(false, "Codex settings: "+err.Error())
+	} else if codex.found {
+		check(codex.problem == "" && !codex.configChange(), "Codex: MCP server \""+Name+"\" in "+codex.configFile)
+		check(codex.problem == "" && !codex.hooksChange(), "Codex: hooks in "+codex.hooksFile+" (Codex asks once to trust them)")
+	}
 
 	db := DBPath(env)
 	if _, err := os.Stat(db); err != nil {

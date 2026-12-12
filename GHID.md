@@ -42,6 +42,17 @@ Sesiunea folosește singură uneltele podului.
 - O revendicare se termină când sesiunea o eliberează sau se închide. La o predare, revendicările trec la sesiunea care preia lucrul.
 - Mesajele mai vechi de 30 de zile se șterg singure. Notele rămân.
 
+## Codex
+
+Dacă ai Codex (agentul de programare de la OpenAI) pe calculator, instalarea pune podul și în el. Codex îți cere o singură dată să aprobi cârligele noi (în Codex: `/hooks`). După asta, firele noi din Codex sunt pe pod, ca orice sesiune:
+
+- apar în `who` pe contul `codex`, cu titlul lor din Codex, și au aceleași unelte;
+- pot primi și trimite mesaje, revendica fișiere și citi ce au făcut celelalte sesiuni; sesiunile Claude pot citi și ele firele din Codex;
+- un fir din Codex **nu poate fi trezit** când stă degeaba: un mesaj pentru el așteaptă. Dacă firul lucrează, îl primește la sfârșitul pasului; altfel, la următorul tău mesaj în acel fir;
+- un fir din Codex contează ca activ 30 de minute după ultimul lui pas.
+
+`setup remove --apply` scoate podul și din Codex, cu o copie de siguranță a setărilor lui înainte.
+
 ## Te uiți din terminal (nu schimbi nimic)
 
 ```
@@ -61,7 +72,7 @@ Le rulezi din folderul tău de utilizator. `doctor` verifică dacă totul e la l
 Podul e un singur program, `claude-bridge` (pe Windows `claude-bridge.exe`). Nu are nevoie de Node sau de altceva instalat. Din folderul `claude-bridge`, după ce programul e construit în `dist` (README spune cum):
 
 - `dist/claude-bridge setup` arată ce s-ar schimba și nu schimbă nimic.
-- `dist/claude-bridge setup --apply` instalează sau actualizează: pune programul în `.claude-bridge/bin`. Prima dată face o copie de siguranță a setărilor lui Claude în `.claude-bridge/backups`. La actualizări, setările lui Claude nu se mai schimbă: se schimbă doar programul.
+- `dist/claude-bridge setup --apply` instalează sau actualizează: pune programul în `.claude-bridge/bin`. Prima dată face o copie de siguranță a setărilor lui Claude (și ale lui Codex, dacă îl ai) în `.claude-bridge/backups`. La actualizări, setările lui Claude nu se mai schimbă: se schimbă doar programul.
 - `dist/claude-bridge setup remove --apply` scoate podul din setările lui Claude, tot cu o copie de siguranță înainte. Mesajele și notele rămân în `.claude-bridge`.
 
 O sesiune pornită înainte de o actualizare își păstrează versiunea până o redeschizi. Toate lucrează pe aceeași bază, deci se înțeleg între ele, și cele cu versiunea veche în Node.

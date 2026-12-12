@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const Version = "0.4.2"
+const Version = "0.5.0"
 
 var Instructions = strings.Join([]string{
 	"claude-bridge links the Claude Code sessions on this computer, across every Claude account (each Desktop window and the terminal).",
@@ -33,6 +33,31 @@ type Tool struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 }
+
+var (
+	readOnlyTools    = map[string]bool{"who": true, "list_notes": true, "read_note": true, "list_claims": true, "list_handoffs": true, "find_sessions": true, "read_session": true}
+	destructiveTools = map[string]bool{"write_note": true, "release": true}
+)
+
+type listedTool struct {
+	Tool
+	Annotations map[string]any `json:"annotations"`
+}
+
+// ListedTools is Tools as tools/list gives them, with hints: every tool works
+// on this computer only, and some only read. Clients such as Codex ask before
+// running a tool that may change things.
+var ListedTools = func() []listedTool {
+	out := make([]listedTool, len(Tools))
+	for i, t := range Tools {
+		hints := map[string]any{"readOnlyHint": readOnlyTools[t.Name], "openWorldHint": false}
+		if !readOnlyTools[t.Name] {
+			hints["destructiveHint"] = destructiveTools[t.Name]
+		}
+		out[i] = listedTool{t, hints}
+	}
+	return out
+}()
 
 func strProp(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
 
@@ -460,7 +485,9 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 				return nil, err
 			}
 			when := "It sees it at its next step or when it checks its messages."
-			if !IsLive(target, NowMS()) {
+			if target.Entrypoint == CodexEntrypoint {
+				when = "It is a Codex thread, which cannot be woken: it gets the message at the end of its current turn, or with its user's next message."
+			} else if !IsLive(target, NowMS()) {
 				when = "It is not running now; it gets the message when it comes back."
 			} else if wake && IsListening(target) {
 				when = "It is idle and listening, so it wakes up for it."
@@ -835,8 +862,15 @@ func (b *Bridge) findSessions(a map[string]any) (any, error) {
 		size := strconv.FormatFloat(math.Round(float64(c.Size)/1048576*10)/10, 'f', -1, 64)
 		// The same [id] as in `who` when the bridge knows the session.
 		id, account := c.SessionID[:min(8, len(c.SessionID))], "?"
-		if known, _ := b.Store.SessionBySessionID(c.SessionID); known != nil {
+		known, _ := b.Store.SessionBySessionID(c.SessionID)
+		if known != nil {
 			id, account = known.Short, orQ(known.Account)
+		}
+		if isCodexRollout(c.File) {
+			account, state = CodexAccount, "Codex"
+			if IsLive(known, NowMS()) {
+				state = "Codex, active"
+			}
 		}
 		title := c.Title
 		if title == "" {

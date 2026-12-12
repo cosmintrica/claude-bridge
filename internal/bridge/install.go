@@ -86,10 +86,44 @@ func BridgeHooks(p Paths) *OMap {
 	)
 }
 
+// CodexHookCommand: Codex runs a hook through cmd.exe on Windows (sh elsewhere),
+// so the program's path is written the way this computer writes it.
+func CodexHookCommand(p Paths) string {
+	bin := filepath.FromSlash(p.Binary)
+	if strings.ContainsAny(bin, " \t") {
+		bin = `"` + bin + `"`
+	}
+	return bin + " hook codex"
+}
+
+// CodexHooks is what the bridge puts in Codex's hooks.json: one command for
+// every event; the program reads the event from its input.
+func CodexHooks(p Paths) *OMap {
+	entry := func(matcher string) *OMap {
+		hook := omap("type", "command", "command", CodexHookCommand(p), "timeout", json.Number("15"))
+		if matcher == "" {
+			return omap("hooks", []any{hook})
+		}
+		return omap("matcher", matcher, "hooks", []any{hook})
+	}
+	return omap(
+		// At start, resume, clear and compact: who am I, who else works, handoffs.
+		"SessionStart", entry(""),
+		// When the user writes: mention unread messages.
+		"UserPromptSubmit", entry(""),
+		// Before a file edit: refuse files another active session claimed. Before a bridge tool: tell it the thread.
+		"PreToolUse", entry(`^(apply_patch|Edit|Write)$|^mcp__claude.bridge__`),
+		// At the end of a turn: a direct message continues the turn.
+		"Stop", entry(""),
+		// When the thread ends: it leaves the bridge and its claims end.
+		"SessionEnd", entry(""),
+	)
+}
+
 var (
 	reBridgeWord = regexp.MustCompile(`(?i)claude-bridge`)
 	reNodeHook   = regexp.MustCompile(`hook\.m?js"? (start|stop|prompt|guard)\b`)
-	reGoHook     = regexp.MustCompile(`(?i)claude-bridge(\.exe)?"? hook (start|stop|prompt|guard)\b`)
+	reGoHook     = regexp.MustCompile(`(?i)claude-bridge(\.exe)?"? hook (start|stop|prompt|guard|codex)\b`)
 )
 
 // isBridgeHook finds this program's hooks and those of the Node version, so an
@@ -156,29 +190,39 @@ func bridgeEntryInPlace(entries []any, want *OMap) bool {
 	return found == 1 && same
 }
 
+// dropBridgeHooks takes every claude-bridge hook out of s["hooks"]; an event,
+// or the hooks object, left empty goes too.
+func dropBridgeHooks(s *OMap) {
+	v, ok := s.Get("hooks")
+	if !ok {
+		return
+	}
+	hooks, ok := v.(*OMap)
+	if !ok {
+		return
+	}
+	for _, event := range hooks.Keys() {
+		ev, _ := hooks.Get(event)
+		entries, ok := ev.([]any)
+		if !ok {
+			continue
+		}
+		if kept := withoutBridgeHooks(entries); len(kept) > 0 {
+			hooks.Set(event, kept)
+		} else {
+			hooks.Delete(event)
+		}
+	}
+	if hooks.Len() == 0 {
+		s.Delete("hooks")
+	}
+}
+
 // WithoutBridge is the settings without any claude-bridge hook or permission.
 // Everything else stays as it was.
 func WithoutBridge(settings *OMap) *OMap {
 	s := cloneJSON(settings).(*OMap)
-	if v, ok := s.Get("hooks"); ok {
-		if hooks, ok := v.(*OMap); ok {
-			for _, event := range hooks.Keys() {
-				ev, _ := hooks.Get(event)
-				entries, ok := ev.([]any)
-				if !ok {
-					continue
-				}
-				if kept := withoutBridgeHooks(entries); len(kept) > 0 {
-					hooks.Set(event, kept)
-				} else {
-					hooks.Delete(event)
-				}
-			}
-			if hooks.Len() == 0 {
-				s.Delete("hooks")
-			}
-		}
-	}
+	dropBridgeHooks(s)
 	if v, ok := s.Get("permissions"); ok {
 		if perms, ok := v.(*OMap); ok {
 			if av, ok := perms.Get("allow"); ok {
@@ -208,13 +252,33 @@ func WithoutBridge(settings *OMap) *OMap {
 // as little as possible: what is already right stays where it is, so a file
 // Claude Code wrote again in its own key order needs no change at all.
 func WithBridge(settings *OMap, p Paths) *OMap {
+	s := withHooks(settings, BridgeHooks(p))
+	perms, _ := getOMap(s, "permissions")
+	if perms == nil {
+		perms = NewOMap()
+		s.Set("permissions", perms)
+	}
+	v, _ := perms.Get("allow")
+	allow, _ := v.([]any)
+	for _, x := range allow {
+		if x == Permission {
+			return s
+		}
+	}
+	perms.Set("allow", append(allow, Permission))
+	return s
+}
+
+// withHooks is a copy of settings whose "hooks" hold the bridge's entry for
+// each event of want, in place of any earlier bridge hook; bridge hooks under
+// other events go.
+func withHooks(settings *OMap, want *OMap) *OMap {
 	s := cloneJSON(settings).(*OMap)
 	hooks, _ := getOMap(s, "hooks")
 	if hooks == nil {
 		hooks = NewOMap()
 		s.Set("hooks", hooks)
 	}
-	want := BridgeHooks(p)
 	for _, event := range hooks.Keys() {
 		if _, ours := want.Get(event); ours {
 			continue
@@ -239,19 +303,6 @@ func WithBridge(settings *OMap, p Paths) *OMap {
 		}
 		hooks.Set(event, append(withoutBridgeHooks(entries), entry))
 	}
-	perms, _ := getOMap(s, "permissions")
-	if perms == nil {
-		perms = NewOMap()
-		s.Set("permissions", perms)
-	}
-	v, _ := perms.Get("allow")
-	allow, _ := v.([]any)
-	for _, x := range allow {
-		if x == Permission {
-			return s
-		}
-	}
-	perms.Set("allow", append(allow, Permission))
 	return s
 }
 
@@ -552,12 +603,145 @@ func setMcp(env Env, global string, want *OMap) error {
 	return writeJSONLike(global, j)
 }
 
+// ---- Codex: the MCP server in config.toml, the hooks in hooks.json ----
+
+const (
+	codexBlockStart = `# >>> claude-bridge (written by "claude-bridge setup"; "claude-bridge setup remove" takes it out)`
+	codexBlockEnd   = "# <<< claude-bridge"
+)
+
+var (
+	reCodexBridgeTable = regexp.MustCompile(`(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*("claude-bridge"|'claude-bridge'|claude-bridge)[ \t]*\]`)
+	reMcpServersLine   = regexp.MustCompile(`(?m)^[ \t]*mcp_servers[ \t]*=`)
+)
+
+func tomlString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// codexBlock is the bridge's MCP server in Codex's config.toml, between two
+// marks setup finds again.
+func codexBlock(p Paths, eol string) string {
+	return strings.Join([]string{
+		codexBlockStart,
+		"[mcp_servers.claude-bridge]",
+		"command = " + tomlString(p.Binary),
+		`args = ["serve", "--codex"]`,
+		codexBlockEnd,
+	}, eol) + eol
+}
+
+// codexBlockSpan is where the bridge's block is: from its first line to the
+// end of its last, or -1.
+func codexBlockSpan(text string) (int, int) {
+	start := strings.Index(text, codexBlockStart)
+	if start < 0 {
+		return -1, -1
+	}
+	n := strings.Index(text[start:], codexBlockEnd)
+	if n < 0 {
+		return -1, -1
+	}
+	end := start + n + len(codexBlockEnd)
+	if strings.HasPrefix(text[end:], "\r\n") {
+		end += 2
+	} else if strings.HasPrefix(text[end:], "\n") {
+		end++
+	}
+	return start, end
+}
+
+// WithoutCodexBlock is config.toml without the bridge's block and the blank
+// line setup put before it. Everything else stays as it was.
+func WithoutCodexBlock(text string) string {
+	start, end := codexBlockSpan(text)
+	if start < 0 {
+		return text
+	}
+	before := text[:start]
+	if strings.HasSuffix(before, "\r\n\r\n") {
+		before = before[:len(before)-2]
+	} else if strings.HasSuffix(before, "\n\n") {
+		before = before[:len(before)-1]
+	}
+	return before + text[end:]
+}
+
+// WithCodexBlock is config.toml with the bridge's MCP server, at the end.
+// A claude-bridge entry setup did not write is left alone, with an error.
+func WithCodexBlock(text string, p Paths) (string, error) {
+	eol := "\n"
+	if strings.Contains(text, "\r\n") {
+		eol = "\r\n"
+	}
+	want := codexBlock(p, eol)
+	if start, end := codexBlockSpan(text); start >= 0 && text[start:end] == want {
+		return text, nil
+	}
+	rest := WithoutCodexBlock(text)
+	if reCodexBridgeTable.MatchString(rest) {
+		return "", fmt.Errorf("its config.toml already has an MCP server named claude-bridge that setup did not write; take it out, then run setup again")
+	}
+	if reMcpServersLine.MatchString(rest) {
+		return "", fmt.Errorf(`its config.toml sets mcp_servers on one line; add [mcp_servers.claude-bridge] with command = %s and args = ["serve", "--codex"] by hand`, tomlString(p.Binary))
+	}
+	if rest != "" && !strings.HasSuffix(rest, "\n") {
+		rest += eol
+	}
+	if rest != "" {
+		rest += eol
+	}
+	return rest + want, nil
+}
+
+// codexPlan is what setup changes in Codex, when Codex is on this computer.
+type codexPlan struct {
+	found                 bool
+	problem               string // why Codex is left as it is
+	configFile, hooksFile string
+	config, wantConfig    string
+	hooks, wantHooks      *OMap
+}
+
+func (c codexPlan) configChange() bool { return c.found && c.wantConfig != c.config }
+func (c codexPlan) hooksChange() bool  { return c.found && !sameJSON(c.hooks, c.wantHooks) }
+
+func planCodex(env Env, p Paths, install bool) (codexPlan, error) {
+	home := CodexHome(env)
+	c := codexPlan{configFile: filepath.Join(home, "config.toml"), hooksFile: filepath.Join(home, "hooks.json")}
+	if st, err := os.Stat(home); err != nil || !st.IsDir() {
+		return c, nil
+	}
+	c.found = true
+	data, err := os.ReadFile(c.configFile)
+	if err != nil && !os.IsNotExist(err) {
+		return c, err
+	}
+	if c.hooks, err = readOrdered(c.hooksFile); err != nil {
+		return c, err
+	}
+	c.config, c.wantConfig, c.wantHooks = string(data), string(data), c.hooks
+	if !install {
+		c.wantConfig = WithoutCodexBlock(c.config)
+		c.wantHooks = cloneJSON(c.hooks).(*OMap)
+		dropBridgeHooks(c.wantHooks)
+		return c, nil
+	}
+	want, err := WithCodexBlock(c.config, p)
+	if err != nil {
+		c.problem = err.Error()
+		return c, nil
+	}
+	c.wantConfig, c.wantHooks = want, withHooks(c.hooks, CodexHooks(p))
+	return c, nil
+}
+
 // Setup installs, updates or removes the bridge.
 //
 //	claude-bridge setup                  show what would change
 //	claude-bridge setup --apply          install, or update to this program
 //	claude-bridge setup remove           show what removing would change
-//	claude-bridge setup remove --apply   take it out of Claude's settings
+//	claude-bridge setup remove --apply   take it out of Claude's (and Codex's) settings
 func Setup(args []string, env Env, out io.Writer) int {
 	apply, action := false, "install"
 	for _, a := range args {
@@ -598,6 +782,10 @@ func Setup(args []string, env Env, out io.Writer) int {
 		mcpChange = !mcpMatches(currentMcp(global), wantMcp)
 	}
 	settingsChange := !sameJSON(settings, wantSettings)
+	codex, err := planCodex(env, p, action == "install")
+	if err != nil {
+		return fail(err)
+	}
 	binary := filepath.FromSlash(p.Binary)
 	binChange := false
 	if action == "install" {
@@ -606,7 +794,7 @@ func Setup(args []string, env Env, out io.Writer) int {
 	}
 
 	if action == "install" {
-		fmt.Fprintf(out, "claude-bridge %s for every Claude account on this computer:\n", Version)
+		fmt.Fprintf(out, "claude-bridge %s for every Claude account on this computer, and Codex:\n", Version)
 		if binChange {
 			was := "none"
 			if _, err := os.Stat(binary); err == nil {
@@ -617,7 +805,7 @@ func Setup(args []string, env Env, out io.Writer) int {
 			fmt.Fprintln(out, "- program: already current")
 		}
 	} else {
-		fmt.Fprintln(out, "Remove claude-bridge from Claude's settings (its messages and notes stay in its folder):")
+		fmt.Fprintln(out, "Remove claude-bridge from Claude's and Codex's settings (its messages and notes stay in its folder):")
 	}
 	mcpText := "no change"
 	if mcpChange {
@@ -635,6 +823,28 @@ func Setup(args []string, env Env, out io.Writer) int {
 		}
 	}
 	fmt.Fprintf(out, "- %s: %s\n", settingsFile, settingsText)
+	switch {
+	case !codex.found:
+		fmt.Fprintln(out, "- Codex: not on this computer")
+	case codex.problem != "":
+		fmt.Fprintf(out, "- Codex: left as it is: %s\n", codex.problem)
+	default:
+		configText, hooksText := "no change", "no change"
+		if codex.configChange() {
+			configText = fmt.Sprintf("MCP server \"%s\" taken out", Name)
+			if action == "install" {
+				configText = fmt.Sprintf("MCP server \"%s\" -> %s serve --codex", Name, p.Binary)
+			}
+		}
+		if codex.hooksChange() {
+			hooksText = "its hooks taken out"
+			if action == "install" {
+				hooksText = "hooks SessionStart, UserPromptSubmit, PreToolUse (edits, bridge tools), Stop (messages), SessionEnd"
+			}
+		}
+		fmt.Fprintf(out, "- %s: %s\n", codex.configFile, configText)
+		fmt.Fprintf(out, "- %s: %s\n", codex.hooksFile, hooksText)
+	}
 	if !apply {
 		fmt.Fprintln(out, "\nNothing changed. Run again with --apply to do it.")
 		return 0
@@ -645,12 +855,16 @@ func Setup(args []string, env Env, out io.Writer) int {
 			return fail(err)
 		}
 	}
-	if mcpChange || settingsChange {
-		dir, err := backupFiles(home, action, global, settingsFile)
+	if mcpChange || settingsChange || codex.configChange() || codex.hooksChange() {
+		files := []string{global, settingsFile}
+		if codex.found {
+			files = append(files, codex.configFile, codex.hooksFile)
+		}
+		dir, err := backupFiles(home, action, files...)
 		if err != nil {
 			return fail(err)
 		}
-		fmt.Fprintf(out, "Backup of Claude's settings: %s\n", dir)
+		fmt.Fprintf(out, "Backup of the settings: %s\n", dir)
 		if mcpChange {
 			if err := setMcp(env, global, wantMcp); err != nil {
 				fmt.Fprintf(out, "%v\n", err)
@@ -658,6 +872,16 @@ func Setup(args []string, env Env, out io.Writer) int {
 		}
 		if settingsChange {
 			if err := writeJSONLike(settingsFile, wantSettings); err != nil {
+				fmt.Fprintf(out, "%v\n", err)
+			}
+		}
+		if codex.configChange() {
+			if err := writeAtomic(codex.configFile, []byte(codex.wantConfig)); err != nil {
+				fmt.Fprintf(out, "%v\n", err)
+			}
+		}
+		if codex.hooksChange() {
+			if err := writeJSONLike(codex.hooksFile, codex.wantHooks); err != nil {
 				fmt.Fprintf(out, "%v\n", err)
 			}
 		}
@@ -670,10 +894,18 @@ func Setup(args []string, env Env, out io.Writer) int {
 	} else {
 		ok = ok && currentMcp(global) == nil
 	}
-	if ok {
-		fmt.Fprintln(out, "Done. New sessions get the bridge tools; hooks use the new program at once.")
-		return 0
+	if codex.found && codex.problem == "" {
+		config, _ := os.ReadFile(codex.configFile)
+		hooks, _ := readOrdered(codex.hooksFile)
+		ok = ok && string(config) == codex.wantConfig && sameJSON(hooks, codex.wantHooks)
 	}
-	fmt.Fprintln(out, "Something did not stick: check the two files; the backup is above.")
-	return 1
+	if !ok {
+		fmt.Fprintln(out, "Something did not stick: check the files above; the backup is above.")
+		return 1
+	}
+	fmt.Fprintln(out, "Done. New sessions get the bridge tools; hooks use the new program at once.")
+	if action == "install" && codex.hooksChange() {
+		fmt.Fprintln(out, "Codex asks once to trust new hooks: trust the claude-bridge hooks (in the Codex terminal: /hooks). Threads started after that are on the bridge.")
+	}
+	return 0
 }

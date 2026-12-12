@@ -10,6 +10,7 @@
 //	        session when a direct message arrives (exit code 2).
 //	guard   PreToolUse on file edits: refuses an edit of a file that another
 //	        active session claimed.
+//	codex   every hook of a Codex thread (codex.go).
 //
 // Hooks also run in sessions that started before the bridge was installed:
 // those join the bridge here and answer through the terminal command.
@@ -51,6 +52,7 @@ type hookSpecific struct {
 	AdditionalContext        string `json:"additionalContext,omitempty"`
 	PermissionDecision       string `json:"permissionDecision,omitempty"`
 	PermissionDecisionReason string `json:"permissionDecisionReason,omitempty"`
+	UpdatedInput             jobj   `json:"updatedInput,omitempty"`
 }
 
 func say(out io.Writer, h hookSpecific) {
@@ -88,7 +90,13 @@ func RunHook(mode string, env Env, in io.Reader, out, errOut io.Writer) (code in
 	if json.Unmarshal(data, &input) != nil || input == nil {
 		input = jobj{}
 	}
-	if _, err := os.Stat(DBPath(env)); err != nil {
+	if mode == "codex" {
+		// Codex hooks come from setup, so the bridge may start here; never in
+		// a folder of the project when no home folder is known.
+		if !filepath.IsAbs(DBPath(env)) {
+			return 0
+		}
+	} else if _, err := os.Stat(DBPath(env)); err != nil {
 		return 0 // the bridge never ran on this computer
 	}
 	store, err := OpenStore(DBPath(env))
@@ -96,6 +104,9 @@ func RunHook(mode string, env Env, in io.Reader, out, errOut io.Writer) (code in
 		return 0
 	}
 	defer store.Close()
+	if mode == "codex" {
+		return hookCodex(store, env, input, out)
+	}
 	if mode == "guard" {
 		return hookGuard(store, input, out)
 	}
@@ -192,9 +203,16 @@ func hookPrompt(store *Store, env Env, me *Session, out io.Writer) int {
 
 func hookGuard(store *Store, input jobj, out io.Writer) int {
 	ti := getObj(input, "tool_input")
-	file := jsString(firstTruthy(ti["file_path"], ti["notebook_path"]))
-	if file == "" {
-		return 0
+	if file := jsString(firstTruthy(ti["file_path"], ti["notebook_path"])); file != "" {
+		guardFiles(store, input, []string{file}, out)
+	}
+	return 0
+}
+
+// guardFiles refuses the step when another active session claimed one of the files.
+func guardFiles(store *Store, input jobj, files []string, out io.Writer) {
+	if len(files) == 0 {
+		return
 	}
 	meKey := ""
 	if sid := getStr(input, "session_id"); sid != "" {
@@ -206,26 +224,28 @@ func hookGuard(store *Store, input jobj, out io.Writer) int {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	res, err := PathResource(file, cwd)
-	if err != nil {
-		return 0
+	for _, file := range files {
+		res, err := PathResource(file, cwd)
+		if err != nil {
+			continue
+		}
+		held, err := store.Conflicts(meKey, res.Resource, NowMS())
+		if err != nil || len(held) == 0 {
+			continue
+		}
+		c := held[0]
+		note := ""
+		if c.Note != "" {
+			note = " (" + c.Note + ")"
+		}
+		say(out, hookSpecific{
+			HookEventName:      "PreToolUse",
+			PermissionDecision: "deny",
+			PermissionDecisionReason: fmt.Sprintf("claude-bridge: %s is claimed by another session, %s [%s] (%s), since %s%s. Coordinate first: send_message to [%s], or work on something else. Only if your user tells you to take it over: release with force, then claim it.",
+				res.Label, orUnnamed(c.OwnerName), c.OwnerShort, orQ(c.OwnerAccount), Stamp(c.CreatedAt, false, NowMS()), note, c.OwnerShort),
+		})
+		return
 	}
-	held, err := store.Conflicts(meKey, res.Resource, NowMS())
-	if err != nil || len(held) == 0 {
-		return 0
-	}
-	c := held[0]
-	note := ""
-	if c.Note != "" {
-		note = " (" + c.Note + ")"
-	}
-	say(out, hookSpecific{
-		HookEventName:      "PreToolUse",
-		PermissionDecision: "deny",
-		PermissionDecisionReason: fmt.Sprintf("claude-bridge: %s is claimed by another session, %s [%s] (%s), since %s%s. Coordinate first: send_message to [%s], or work on something else. Only if your user tells you to take it over: release with force, then claim it.",
-			res.Label, orUnnamed(c.OwnerName), c.OwnerShort, orQ(c.OwnerAccount), Stamp(c.CreatedAt, false, NowMS()), note, c.OwnerShort),
-	})
-	return 0
 }
 
 func wakeText(env Env, me *Session, msgs []Message) string {

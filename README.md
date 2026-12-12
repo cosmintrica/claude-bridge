@@ -1,6 +1,6 @@
 # claude-bridge
 
-A local MCP server that lets the Claude Code sessions on one computer work together across every Claude account: each Claude Desktop window (Code tab) and the terminal CLI. Nothing leaves the computer.
+A local MCP server that lets the Claude Code sessions on one computer work together across every Claude account: each Claude Desktop window (Code tab) and the terminal CLI, and [Codex](#codex) threads too. Nothing leaves the computer.
 
 Romanian user guide: [GHID.md](GHID.md).
 
@@ -17,7 +17,7 @@ An independent project, not made by or affiliated with Anthropic.
    On a Mac, make the file runnable first (`chmod +x claude-bridge-mac-arm64`).
 3. Start a new Claude Code session, or send a message in one that is open: it joins the bridge by itself.
 
-To take it out: `claude-bridge setup remove --apply`. Windows is where it runs every day; the Mac builds come from the same code and are tested less.
+To take it out: `claude-bridge setup remove --apply`. When Codex is on the computer, setup adds the bridge to it too, and takes it out again. Windows is where it runs every day; the Mac builds come from the same code and are tested less.
 
 It pairs with [Claude Desktop Switcher](https://github.com/cosmintrica/claude-desktop-switcher), a fork of [OpenScz/claude-desktop-switcher](https://github.com/OpenScz/claude-desktop-switcher): it keeps several Claude accounts on one Windows computer, opens each in a window of its own and shows the bridge's sessions in the tray. The bridge works without it.
 
@@ -45,6 +45,17 @@ Hooks (installed with the server, and live at once in sessions that were already
 
 Every hook fails open: if anything goes wrong, it does nothing. A session that started before the install has no bridge tools but joins through its hooks; it reads and answers with `~/.claude-bridge/bin/claude-bridge tool <tool> key=value ...` from its own Bash or PowerShell tool.
 
+## Codex
+
+When Codex (OpenAI's coding agent, its app or its CLI) is on the computer, `setup --apply` adds the bridge to it as well: the MCP server in `~/.codex/config.toml` (`claude-bridge serve --codex`, between two marked lines that setup finds again) and one hook command for five events in `~/.codex/hooks.json`. Codex asks once to trust new hooks (`/hooks`); threads that start after that are on the bridge. `CODEX_HOME` moves Codex's folder, as for Codex itself.
+
+- A Codex thread shows in `who` on account `codex`, named by its title in Codex, and has the same tools. It counts as active for 30 minutes after its last step, since Codex keeps nothing running between turns.
+- Codex's server is shared, so a call tells which thread makes it: the PreToolUse hook adds the thread's id to the call, and the ids Codex puts in the call's `_meta` are a fallback.
+- An `apply_patch` of a file another active session claimed is refused, as Claude Code's edits are.
+- Codex cannot start a turn from outside, so a message for an idle Codex thread waits: the Stop hook continues a working thread with it at the end of its turn, and its user's next message mentions it. Claude sessions still wake up for a Codex thread's messages.
+- `find_sessions` and `read_session` read Codex threads too, from `~/.codex/sessions`; sub-agents' threads are left out.
+- An MCP server named `claude-bridge` that setup did not write is left alone, and so is all of Codex then.
+
 ## How it works
 
 - The bridge is one program, `claude-bridge` (`claude-bridge.exe` on Windows), written in Go: `serve` is the MCP server, `hook <event>` the hooks, the other commands are for a terminal. It needs nothing else installed: SQLite comes with it ([modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), no C compiler).
@@ -68,10 +79,10 @@ GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/claude-brid
 ```
 dist/claude-bridge setup                  # show what would change
 dist/claude-bridge setup --apply          # install, or update to this program
-dist/claude-bridge setup remove --apply   # take it out of Claude's settings
+dist/claude-bridge setup remove --apply   # take it out of Claude's (and Codex's) settings
 ```
 
-`--apply` puts the program in `~/.claude-bridge/bin/`. A copy that running sessions still use cannot be overwritten on Windows, so it is first moved to `bin/old/` (removed by a later update once free). Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` to `~/.claude-bridge/backups/` and points them at the program: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings, keeping the files' key order, indent and line endings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the program. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
+`--apply` puts the program in `~/.claude-bridge/bin/`. A copy that running sessions still use cannot be overwritten on Windows, so it is first moved to `bin/old/` (removed by a later update once free). Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` (and Codex's `config.toml` and `hooks.json`) to `~/.claude-bridge/backups/` and points them at the program: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings, keeping the files' key order, indent and line endings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the program. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
 
 ### From the Node version
 
@@ -89,7 +100,7 @@ The first version was written for Node.js (`src/`, `scripts/setup.js`, still her
 go test ./...
 ```
 
-They cover the storage (messages, receipts, notes, claims, handoffs, wake-up limits, housekeeping, upgrade of an older file), eight processes writing at once, two server processes on two accounts talking MCP, a Node and a Go server on one storage file, the hooks, identity, read_session, the settings merge and the setup itself in a folder of its own. `npm test` runs the Node version's tests while it is here.
+They cover the storage (messages, receipts, notes, claims, handoffs, wake-up limits, housekeeping, upgrade of an older file), eight processes writing at once, two server processes on two accounts talking MCP, a Node and a Go server on one storage file, the hooks, identity, read_session, the settings merge and the setup itself in a folder of its own, and Codex's hooks, server, threads and setup on made-up files (never the computer's own `~/.codex`). `npm test` runs the Node version's tests while it is here.
 
 ## License
 

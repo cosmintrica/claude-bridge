@@ -621,15 +621,18 @@ func (s *Store) SessionBySessionID(sessionID string) (*Session, error) {
 }
 
 func IsLive(row *Session, now int64) bool {
-	return row != nil && row.ClosedAt == 0 && now-row.LastSeen < LiveMS
+	return row != nil && row.ClosedAt == 0 && now-row.LastSeen < liveWindow(row)
 }
+
+// liveOwnerSQL: the claim's owner (sessions s) is active; :live and :codex_live are the oldest check-ins that count.
+const liveOwnerSQL = `s.closed_at IS NULL AND s.last_seen >= CASE WHEN s.entrypoint = 'codex' THEN :codex_live ELSE :live END`
 
 func (s *Store) ListSessions(since int64) ([]Session, error) {
 	return queryAll[Session](s, "SELECT * FROM sessions WHERE last_seen >= ? ORDER BY last_seen DESC", since)
 }
 
 func (s *Store) LiveSessions(now int64) ([]Session, error) {
-	rows, err := s.ListSessions(now - LiveMS)
+	rows, err := s.ListSessions(now - CodexLiveMS)
 	if err != nil {
 		return nil, err
 	}
@@ -982,12 +985,12 @@ func cleanNoteName(name string) (string, error) {
 func (s *Store) Conflicts(ownerKey, resource string, now int64) ([]Claim, error) {
 	return queryAll[Claim](s, `SELECT c.*, s.name AS owner_name, s.short AS owner_short, s.account AS owner_account
       FROM claims c JOIN sessions s ON s.key = c.owner_key
-      WHERE c.owner_key <> :owner AND s.closed_at IS NULL AND s.last_seen >= :live
+      WHERE c.owner_key <> :owner AND `+liveOwnerSQL+`
         AND (c.expires_at IS NULL OR c.expires_at > :now)
         AND (c.resource = :r
           OR (substr(c.resource, -1) = '/' AND substr(:r, 1, length(c.resource)) = c.resource)
           OR (substr(:r, -1) = '/' AND substr(c.resource, 1, length(:r)) = :r))`,
-		sql.Named("owner", ownerKey), sql.Named("r", resource), sql.Named("live", now-LiveMS), sql.Named("now", now))
+		sql.Named("owner", ownerKey), sql.Named("r", resource), sql.Named("live", now-LiveMS), sql.Named("codex_live", now-CodexLiveMS), sql.Named("now", now))
 }
 
 func (s *Store) ClaimsOf(key string, now int64) ([]Claim, error) {
@@ -1080,8 +1083,8 @@ func (s *Store) Release(owner *Session, resources []string, all, force bool) ([]
 func (s *Store) ListClaims(now int64) ([]Claim, error) {
 	return queryAll[Claim](s, `SELECT c.*, s.name AS owner_name, s.short AS owner_short, s.account AS owner_account
       FROM claims c JOIN sessions s ON s.key = c.owner_key
-      WHERE s.closed_at IS NULL AND s.last_seen >= ? AND (c.expires_at IS NULL OR c.expires_at > ?)
-      ORDER BY s.last_seen DESC, c.created_at`, now-LiveMS, now)
+      WHERE `+liveOwnerSQL+` AND (c.expires_at IS NULL OR c.expires_at > :now)
+      ORDER BY s.last_seen DESC, c.created_at`, sql.Named("live", now-LiveMS), sql.Named("codex_live", now-CodexLiveMS), sql.Named("now", now))
 }
 
 // ---- handoffs: a session passes its work to a session on any account ----
