@@ -100,7 +100,7 @@ func codexJoin(store *Store, env Env, input jobj, now int64) *Session {
 	sid := getStr(input, "session_id")
 	cwd := getStr(input, "cwd")
 	row, err := store.UpsertSession(SessionInput{
-		Key: sid, SessionID: sid, Name: codexThreadName(env, sid),
+		Key: sid, Short: codexShort(sid), SessionID: sid, Name: codexThreadName(env, sid),
 		Account: CodexAccount, Entrypoint: CodexEntrypoint, Via: "mcp",
 		Cwd: cwd, Project: ProjectLabel(cwd), TranscriptPath: getStr(input, "transcript_path"),
 	}, now)
@@ -201,7 +201,7 @@ func codexCaller(env Env, store *Store, args, meta map[string]any) *Session {
 			continue
 		}
 		row, err := store.UpsertSession(SessionInput{
-			Key: id, SessionID: id, Name: codexThreadName(env, id),
+			Key: id, Short: codexShort(id), SessionID: id, Name: codexThreadName(env, id),
 			Account: CodexAccount, Entrypoint: CodexEntrypoint, Via: "mcp",
 			Cwd: head.Cwd, Project: ProjectLabel(head.Cwd), TranscriptPath: file,
 		}, NowMS())
@@ -254,6 +254,29 @@ func metaIDs(meta map[string]any) []string {
 	}
 	walk(meta, 0)
 	return append(sessions, threads...)
+}
+
+// codexShort is a Codex thread's [id]: the end of its id. Codex ids start with
+// the time they were made, so the threads of the same hours share their start.
+func codexShort(id string) string {
+	s := strings.ToLower(reNotAlnum.ReplaceAllString(id, ""))
+	return s[max(0, len(s)-6):]
+}
+
+// convShort is the [id] find_sessions shows for a conversation.
+func convShort(c Conversation) string {
+	if isCodexRollout(c.File) {
+		return codexShort(c.SessionID)
+	}
+	return c.SessionID[:min(8, len(c.SessionID))]
+}
+
+// convMatches: the conversation's id starts with id, or a Codex thread's ends with it.
+func convMatches(c Conversation, id string) bool {
+	if strings.HasPrefix(c.SessionID, id) {
+		return true
+	}
+	return isCodexRollout(c.File) && len(id) >= 6 && strings.HasSuffix(strings.ReplaceAll(c.SessionID, "-", ""), id)
 }
 
 func inputOf(row *Session) SessionInput {

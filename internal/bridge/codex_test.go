@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	codexThreadID = "0dd1e5e5-1111-4222-8333-444455556666"
-	codexSubID    = "5ab0a6e1-1111-4222-8333-444455556666"
-	otherThreadID = "7e7e7e7e-1111-4222-8333-444455556666"
+	// Codex ids start with the time they were made: threads of the same hours share the start.
+	codexThreadID = "019b2f00-1111-7222-8333-44445555aa01"
+	codexSubID    = "019b2f00-1111-7222-8333-44445555aa02"
+	otherThreadID = "019b2f00-1111-7222-8333-44445555aa03"
 )
 
 func writeLines(t *testing.T, file string, lines []any) {
@@ -108,7 +109,37 @@ func TestCodexThreadsAreListedAndFoundButNotTheirSubAgents(t *testing.T) {
 	info := WithInfo(found[0])
 	eq(t, []string{info.Title, info.Cwd, info.Branch}, []string{"Codex forum work", "/work/codex-forum", "feature/codex"})
 	eq(t, FindConversationFile(codexThreadID, env), file)
-	eq(t, FindConversationFile("0dd1e5e5", env), "")
+	eq(t, FindConversationFile("55aa01e5", env), "")
+}
+
+func TestCodexThreadsOfTheSameHoursGetIDsOfTheirOwn(t *testing.T) {
+	home, file := writeCodexHome(t)
+	day := filepath.Dir(file)
+	writeLines(t, filepath.Join(day, "rollout-2026-12-13T10-01-00-"+otherThreadID+".jsonl"), []any{
+		map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "type": "session_meta", "payload": map[string]any{"id": otherThreadID, "session_id": otherThreadID, "cwd": "/work/other", "source": "exec"}},
+	})
+	env := Env{"CLAUDE_CONFIG_DIR": t.TempDir(), "CODEX_HOME": home}
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	b := &Bridge{env: env, Store: s, via: "mcp"}
+	found := b.Call("find_sessions", map[string]any{"days": 1}).Content[0]["text"].(string)
+	match(t, found, `\(untitled\) \[55aa03\] · codex · other · Codex`)
+	match(t, found, `Codex forum work \[55aa01\] · codex · codex-forum · feature/codex · Codex`)
+	ref, err := b.conversationFor("55aa03")
+	mustOK(t, err)
+	eq(t, filepath.Base(ref.file), filepath.Base(day+"/rollout-2026-12-13T10-01-00-"+otherThreadID+".jsonl"))
+	_, err = b.conversationFor("019b2f")
+	mustFail(t, err, `matches 2 conversations: .*\[55aa0[13]\].*\[55aa0[13]\]`)
+	match(t, b.Call("read_session", map[string]any{"session": "55aa03"}).Content[0]["text"].(string), `^Codex thread "\(untitled\)" · .*other`)
+
+	h := setupHooks(t)
+	defer h.s.Close()
+	for _, id := range []string{codexThreadID, otherThreadID} {
+		hook(t, "codex", map[string]any{"session_id": id, "hook_event_name": "SessionStart", "cwd": t.TempDir(), "source": "startup"}, withEnv(h.env, "CODEX_HOME", home)).wait(t)
+	}
+	one, _ := h.s.Session(codexThreadID)
+	two, _ := h.s.Session(otherThreadID)
+	eq(t, []string{one.Short, two.Short}, []string{"55aa01", "55aa03"})
 }
 
 func TestPatchFilesAndTheIDsInACallsMeta(t *testing.T) {
@@ -173,11 +204,11 @@ func TestCodexHooksJoinTellUnreadAddTheThreadGuardEditsAndContinueTheTurn(t *tes
 	r := hook(t, "codex", codexInput("SessionStart", main, m{"source": "startup"}), env).wait(t)
 	eq(t, r.code, 0)
 	text := hookOut(t, r)["additionalContext"].(string)
-	match(t, text, `^claude-bridge: you are Codex forum work \[0dd1e5\] on codex`)
+	match(t, text, `^claude-bridge: you are Codex forum work \[55aa01\] on codex`)
 	match(t, text, `- Alpha \[a1\] · alpha@`)
 	match(t, text, `send_message reaches any of them .* Messages for you arrive at the end of your turn`)
 	row, _ := h.s.Session(codexThreadID)
-	eq(t, []string{row.Entrypoint, row.Account, row.Via, row.Short, row.Project}, []string{CodexEntrypoint, CodexAccount, "mcp", "0dd1e5", "repo"})
+	eq(t, []string{row.Entrypoint, row.Account, row.Via, row.Short, row.Project}, []string{CodexEntrypoint, CodexAccount, "mcp", "55aa01", "repo"})
 
 	_, err := h.s.Send(h.a, row, "Are the codex tests green?", true, 0, NowMS())
 	mustOK(t, err)
@@ -253,7 +284,7 @@ func TestTheServerCodexStartsKnowsTheThreadFromTheHookOrFromItsMeta(t *testing.T
 	match(t, result["content"].([]any)[0].(m)["text"].(string), `does not know yet which Codex thread this is.*trust the claude-bridge hooks`)
 
 	who := srv.tool("who", m{"_thread": codexThreadID})
-	match(t, who, `^You: Codex forum work \[0dd1e5\] · codex · Codex · codex-forum · last step \d\d:\d\d`)
+	match(t, who, `^You: Codex forum work \[55aa01\] · codex · Codex · codex-forum · last step \d\d:\d\d`)
 	match(t, who, `- Alpha \[a1\] · alpha@`)
 	match(t, who, `send_message reaches any of them by name or \[id\]`)
 
@@ -262,11 +293,11 @@ func TestTheServerCodexStartsKnowsTheThreadFromTheHookOrFromItsMeta(t *testing.T
 	match(t, sent["result"].(m)["content"].([]any)[0].(m)["text"].(string), `^Sent to Alpha \[a1\] \(alpha@\), message #1\.`)
 	unread, err := s.Unread(a.Key)
 	mustOK(t, err)
-	eq(t, []string{unread[0].FromLabel, unread[0].Body}, []string{"Codex forum work [0dd1e5] (codex)", "Tests fixed"})
+	eq(t, []string{unread[0].FromLabel, unread[0].Body}, []string{"Codex forum work [55aa01] (codex)", "Tests fixed"})
 
 	alpha := &Bridge{env: Env(env), Store: s, via: "mcp", Self: inputOf(a)}
-	answer := alpha.Call("send_message", map[string]any{"to": "0dd1e5", "text": "Are you done?"})
-	match(t, answer.Content[0]["text"].(string), `^Sent to Codex forum work \[0dd1e5\] \(codex\), message #2\. It is a Codex thread, which cannot be woken`)
+	answer := alpha.Call("send_message", map[string]any{"to": "55aa01", "text": "Are you done?"})
+	match(t, answer.Content[0]["text"].(string), `^Sent to Codex forum work \[55aa01\] \(codex\), message #2\. It is a Codex thread, which cannot be woken`)
 }
 
 func TestSetupAddsTheBridgeToCodexAndTakesItOutCleanly(t *testing.T) {
@@ -303,6 +334,7 @@ func TestSetupAddsTheBridgeToCodexAndTakesItOutCleanly(t *testing.T) {
 		eq(t, path(t, entries[len(entries)-1], "hooks", 0, "command"), CodexHookCommand(p), event)
 	}
 	eq(t, path(t, hooks, "hooks", "PreToolUse", 0, "matcher"), `^(apply_patch|Edit|Write)$|^mcp__claude.bridge__`)
+	eq(t, CompactJSON(path(t, hooks, "hooks", "SessionEnd", 0, "hooks", 0, "timeout")), "3", "Codex allows SessionEnd 3 seconds")
 	backups, _ := os.ReadDir(filepath.Join(home, "backups"))
 	eq(t, len(backups), 1)
 	kept, _ := os.ReadFile(filepath.Join(home, "backups", backups[0].Name(), "config.toml"))

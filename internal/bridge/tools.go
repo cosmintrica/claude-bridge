@@ -378,7 +378,7 @@ func (b *Bridge) conversationFor(ref string) (convRef, error) {
 	convs := ListConversations(b.env, 60)
 	var hits []Conversation
 	for _, c := range convs {
-		if strings.HasPrefix(c.SessionID, id) {
+		if convMatches(c, id) {
 			hits = append(hits, c)
 		}
 	}
@@ -416,7 +416,7 @@ func (b *Bridge) conversationFor(ref string) (convRef, error) {
 			if title == "" {
 				title = "(untitled)"
 			}
-			names = append(names, title+" ["+h.SessionID[:min(8, len(h.SessionID))]+"]")
+			names = append(names, title+" ["+convShort(h)+"]")
 		}
 		return convRef{}, errs(fmt.Sprintf("\"%s\" matches %d conversations: %s. Use the [id].", q, len(hits), strings.Join(names, "; ")))
 	}
@@ -861,7 +861,7 @@ func (b *Bridge) findSessions(a map[string]any) (any, error) {
 		}
 		size := strconv.FormatFloat(math.Round(float64(c.Size)/1048576*10)/10, 'f', -1, 64)
 		// The same [id] as in `who` when the bridge knows the session.
-		id, account := c.SessionID[:min(8, len(c.SessionID))], "?"
+		id, account := convShort(c), "?"
 		known, _ := b.Store.SessionBySessionID(c.SessionID)
 		if known != nil {
 			id, account = known.Short, orQ(known.Account)

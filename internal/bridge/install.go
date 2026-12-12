@@ -99,8 +99,8 @@ func CodexHookCommand(p Paths) string {
 // CodexHooks is what the bridge puts in Codex's hooks.json: one command for
 // every event; the program reads the event from its input.
 func CodexHooks(p Paths) *OMap {
-	entry := func(matcher string) *OMap {
-		hook := omap("type", "command", "command", CodexHookCommand(p), "timeout", json.Number("15"))
+	entry := func(matcher, timeout string) *OMap {
+		hook := omap("type", "command", "command", CodexHookCommand(p), "timeout", json.Number(timeout))
 		if matcher == "" {
 			return omap("hooks", []any{hook})
 		}
@@ -108,15 +108,15 @@ func CodexHooks(p Paths) *OMap {
 	}
 	return omap(
 		// At start, resume, clear and compact: who am I, who else works, handoffs.
-		"SessionStart", entry(""),
+		"SessionStart", entry("", "15"),
 		// When the user writes: mention unread messages.
-		"UserPromptSubmit", entry(""),
+		"UserPromptSubmit", entry("", "15"),
 		// Before a file edit: refuse files another active session claimed. Before a bridge tool: tell it the thread.
-		"PreToolUse", entry(`^(apply_patch|Edit|Write)$|^mcp__claude.bridge__`),
+		"PreToolUse", entry(`^(apply_patch|Edit|Write)$|^mcp__claude.bridge__`, "15"),
 		// At the end of a turn: a direct message continues the turn.
-		"Stop", entry(""),
-		// When the thread ends: it leaves the bridge and its claims end.
-		"SessionEnd", entry(""),
+		"Stop", entry("", "15"),
+		// When the thread ends: it leaves the bridge and its claims end. Codex allows this one 3 seconds.
+		"SessionEnd", entry("", "3"),
 	)
 }
 

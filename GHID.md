@@ -49,7 +49,8 @@ Dacă ai Codex (agentul de programare de la OpenAI) pe calculator, instalarea pu
 - apar în `who` pe contul `codex`, cu titlul lor din Codex, și au aceleași unelte;
 - pot primi și trimite mesaje, revendica fișiere și citi ce au făcut celelalte sesiuni; sesiunile Claude pot citi și ele firele din Codex;
 - un fir din Codex **nu poate fi trezit** când stă degeaba: un mesaj pentru el așteaptă. Dacă firul lucrează, îl primește la sfârșitul pasului; altfel, la următorul tău mesaj în acel fir;
-- un fir din Codex contează ca activ 30 de minute după ultimul lui pas.
+- un fir din Codex contează ca activ 30 de minute după ultimul lui pas;
+- firele pornite fără fereastră (`codex exec`) sunt și ele pe pod, dar aplicația Codex nu le arată în listă.
 
 `setup remove --apply` scoate podul și din Codex, cu o copie de siguranță a setărilor lui înainte.
 

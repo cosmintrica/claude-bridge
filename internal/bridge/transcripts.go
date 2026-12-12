@@ -897,6 +897,9 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 		size *= 4
 	}
 	title := info.Title
+	if title == "" && isCodexRollout(file) {
+		title = "(untitled)"
+	}
 	if title == "" {
 		title = strings.TrimSuffix(filepath.Base(file), ".jsonl")
 	}
