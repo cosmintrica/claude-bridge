@@ -47,7 +47,7 @@ Every hook fails open: if anything goes wrong, it does nothing. A session that s
 
 ## Codex
 
-When Codex (OpenAI's coding agent, its app or its CLI) is on the computer, `setup --apply` adds the bridge to it as well: the MCP server in `~/.codex/config.toml` (`claude-bridge serve --codex`, between two marked lines that setup finds again) and one hook command for five events in `~/.codex/hooks.json`. Codex asks once to trust new hooks (`/hooks`); threads that start after that are on the bridge. `CODEX_HOME` moves Codex's folder, as for Codex itself.
+When Codex (OpenAI's coding agent, its app or its CLI) is on the computer, `setup --apply` adds the bridge to it as well: the MCP server in `~/.codex/config.toml` (`claude-bridge serve --codex`: the `[mcp_servers.claude-bridge]` table with a comment line of setup's above it; keys and tool approvals Codex writes into it are kept on updates, and what Codex writes elsewhere in the file is never touched) and one hook command for five events in `~/.codex/hooks.json`. Codex asks once to trust new hooks (`/hooks`); threads that start after that are on the bridge. `CODEX_HOME` moves Codex's folder, as for Codex itself.
 
 - A Codex thread shows in `who` on account `codex`, named by its title in Codex, and has the same tools. It counts as active for 30 minutes after its last step, since Codex keeps nothing running between turns.
 - Codex's server is shared, so a call tells which thread makes it: the PreToolUse hook adds the thread's id to the call, and the ids Codex puts in the call's `_meta` are a fallback.

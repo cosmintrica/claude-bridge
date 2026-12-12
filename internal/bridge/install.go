@@ -605,93 +605,246 @@ func setMcp(env Env, global string, want *OMap) error {
 
 // ---- Codex: the MCP server in config.toml, the hooks in hooks.json ----
 
+// The bridge's entry in Codex's config.toml is the [mcp_servers.claude-bridge]
+// table with setup's comment line just above it: Codex keeps a comment above a
+// table where it is when it writes the file. What Codex adds there later stays:
+// keys in the table and its sub-tables (a tool's approval) until the entry
+// goes, tables after it (its trust in hooks) always.
 const (
-	codexBlockStart = `# >>> claude-bridge (written by "claude-bridge setup"; "claude-bridge setup remove" takes it out)`
-	codexBlockEnd   = "# <<< claude-bridge"
+	codexMark   = `# claude-bridge: written by "claude-bridge setup"; "claude-bridge setup remove" takes it out`
+	codexOldEnd = "# <<< claude-bridge" // the first 0.5.0 build closed the entry with this line
+	tomlBridge  = `("claude-bridge"|'claude-bridge'|claude-bridge)`
 )
 
 var (
-	reCodexBridgeTable = regexp.MustCompile(`(?m)^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*("claude-bridge"|'claude-bridge'|claude-bridge)[ \t]*\]`)
-	reMcpServersLine   = regexp.MustCompile(`(?m)^[ \t]*mcp_servers[ \t]*=`)
+	reTomlHeader     = regexp.MustCompile(`^[ \t]*(\[\[?)([^\[\]]*)\]\]?[ \t]*(#.*)?$`)
+	reTomlNothing    = regexp.MustCompile(`^[ \t]*(#.*)?$`)
+	reTomlKey        = regexp.MustCompile(`^[ \t]*([A-Za-z0-9_-]+)[ \t]*=`)
+	reTomlCommand    = regexp.MustCompile(`^[ \t]*command[ \t]*=[ \t]*("([^"\\]|\\.)*"|'[^']*')[ \t]*(#.*)?$`)
+	reTomlArgs       = regexp.MustCompile(`^[ \t]*args[ \t]*=[ \t]*\[[^\[\]]*\][ \t]*(#.*)?$`)
+	reMcpServersLine = regexp.MustCompile(`^[ \t]*mcp_servers[ \t]*=`)
+	reBridgeDotted   = regexp.MustCompile(`^[ \t]*mcp_servers[ \t]*\.[ \t]*` + tomlBridge + `[ \t]*[.=]`)
+	reBridgeKey      = regexp.MustCompile(`^[ \t]*` + tomlBridge + `[ \t]*[.=]`)
 )
 
 func tomlString(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-// codexBlock is the bridge's MCP server in Codex's config.toml, between two
-// marks setup finds again.
-func codexBlock(p Paths, eol string) string {
-	return strings.Join([]string{
-		codexBlockStart,
-		"[mcp_servers.claude-bridge]",
-		"command = " + tomlString(p.Binary),
-		`args = ["serve", "--codex"]`,
-		codexBlockEnd,
-	}, eol) + eol
+// tomlKeyPath is a dotted key's parts, unquoted.
+func tomlKeyPath(s string) []string {
+	var parts []string
+	var cur strings.Builder
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote != 0:
+			cur.WriteByte(c)
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '.':
+			parts = append(parts, strings.TrimSpace(cur.String()))
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	return append(parts, strings.TrimSpace(cur.String()))
 }
 
-// codexBlockSpan is where the bridge's block is: from its first line to the
-// end of its last, or -1.
-func codexBlockSpan(text string) (int, int) {
-	start := strings.Index(text, codexBlockStart)
-	if start < 0 {
-		return -1, -1
+// tomlLines is a file's lines, each with its line end.
+func tomlLines(text string) []string {
+	lines := strings.SplitAfter(text, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
 	}
-	n := strings.Index(text[start:], codexBlockEnd)
-	if n < 0 {
-		return -1, -1
-	}
-	end := start + n + len(codexBlockEnd)
-	if strings.HasPrefix(text[end:], "\r\n") {
-		end += 2
-	} else if strings.HasPrefix(text[end:], "\n") {
-		end++
-	}
-	return start, end
+	return lines
 }
 
-// WithoutCodexBlock is config.toml without the bridge's block and the blank
-// line setup put before it. Everything else stays as it was.
-func WithoutCodexBlock(text string) string {
-	start, end := codexBlockSpan(text)
-	if start < 0 {
-		return text
-	}
-	before := text[:start]
-	if strings.HasSuffix(before, "\r\n\r\n") {
-		before = before[:len(before)-2]
-	} else if strings.HasSuffix(before, "\n\n") {
-		before = before[:len(before)-1]
-	}
-	return before + text[end:]
+func bare(line string) string { return strings.TrimRight(line, "\r\n") }
+
+func lineEnd(line string) string { return line[len(bare(line)):] }
+
+func codexEntryLines(p Paths) []string {
+	return []string{codexMark, "[mcp_servers.claude-bridge]", "command = " + tomlString(p.Binary), `args = ["serve", "--codex"]`}
 }
 
-// WithCodexBlock is config.toml with the bridge's MCP server, at the end.
-// A claude-bridge entry setup did not write is left alone, with an error.
-func WithCodexBlock(text string, p Paths) (string, error) {
+// codexEntry is where the bridge's MCP server is in config.toml's lines.
+type codexEntry struct {
+	table, from, end int      // its [mcp_servers.claude-bridge] line, its first line, after its last; -1: none
+	marked           bool     // setup's comment is just above the table
+	spans            [][2]int // its lines and its sub-tables': [from, to)
+	inline, theirs   bool     // mcp_servers set on one line; a claude-bridge server setup did not write
+}
+
+func findCodexEntry(lines []string) codexEntry {
+	e := codexEntry{table: -1, from: -1, end: -1}
+	var path []string // the table a line is in
+	for i := range lines {
+		l := bare(lines[i])
+		m := reTomlHeader.FindStringSubmatch(l)
+		if m == nil {
+			switch {
+			case len(path) == 0 && reMcpServersLine.MatchString(l):
+				e.inline = true
+			case len(path) == 0 && reBridgeDotted.MatchString(l), len(path) == 1 && path[0] == "mcp_servers" && reBridgeKey.MatchString(l):
+				e.theirs = true
+			}
+			continue
+		}
+		path = tomlKeyPath(m[2])
+		if len(path) < 2 || path[0] != "mcp_servers" || path[1] != "claude-bridge" {
+			continue
+		}
+		// A table runs to the next header; comments and blank lines just
+		// before that header are the next table's.
+		end := i + 1
+		for end < len(lines) && !reTomlHeader.MatchString(bare(lines[end])) {
+			end++
+		}
+		for end > i+1 && reTomlNothing.MatchString(bare(lines[end-1])) {
+			end--
+		}
+		from := i
+		if len(path) == 2 {
+			if m[1] == "[[" || e.table >= 0 {
+				e.theirs = true
+				continue
+			}
+			above := ""
+			if i > 0 {
+				above = strings.TrimSpace(bare(lines[i-1]))
+			}
+			e.table, e.end = i, end
+			if strings.HasPrefix(above, "#") && strings.Contains(above, "claude-bridge setup") {
+				e.marked, from = true, i-1
+			} else {
+				e.theirs = true
+			}
+			e.from = from
+		}
+		e.spans = append(e.spans, [2]int{from, end})
+	}
+	return e
+}
+
+// withoutOldEnd drops the closing line of the first 0.5.0 build, which Codex
+// may have moved past tables of its own.
+func withoutOldEnd(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.TrimSpace(l) != codexOldEnd {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// WithoutCodexEntry is config.toml without the bridge's MCP server: its table,
+// setup's comment and the table's sub-tables. Everything else stays.
+func WithoutCodexEntry(text string) string {
+	lines := withoutOldEnd(tomlLines(text))
+	e := findCodexEntry(lines)
+	if !e.marked {
+		return strings.Join(lines, "")
+	}
+	drop := map[int]bool{}
+	for _, s := range e.spans {
+		for i := s[0]; i < s[1]; i++ {
+			drop[i] = true
+		}
+	}
+	// When nothing follows, the blank lines around the entry go with it.
+	rest := false
+	for i := e.from; i < len(lines) && !rest; i++ {
+		rest = !drop[i] && !reTomlNothing.MatchString(bare(lines[i]))
+	}
+	if !rest {
+		if e.from > 0 && strings.TrimSpace(lines[e.from-1]) == "" {
+			drop[e.from-1] = true
+		}
+		for i := e.from; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "" {
+				drop[i] = true
+			}
+		}
+	}
+	// Where the entry was, one blank line is enough.
+	var out strings.Builder
+	gap, blank := false, false
+	for i, l := range lines {
+		if drop[i] {
+			gap = true
+			continue
+		}
+		empty := strings.TrimSpace(l) == ""
+		if gap && empty && blank {
+			continue
+		}
+		if !empty {
+			gap = false
+		}
+		blank = empty
+		out.WriteString(l)
+	}
+	return out.String()
+}
+
+// WithCodexEntry is config.toml with the bridge's MCP server: at the end, or,
+// when setup wrote it before, with its command and arguments made right and
+// whatever else is in it kept. A claude-bridge server setup did not write is
+// left alone, with an error.
+func WithCodexEntry(text string, p Paths) (string, error) {
 	eol := "\n"
 	if strings.Contains(text, "\r\n") {
 		eol = "\r\n"
 	}
-	want := codexBlock(p, eol)
-	if start, end := codexBlockSpan(text); start >= 0 && text[start:end] == want {
-		return text, nil
-	}
-	rest := WithoutCodexBlock(text)
-	if reCodexBridgeTable.MatchString(rest) {
+	lines := withoutOldEnd(tomlLines(text))
+	e := findCodexEntry(lines)
+	want := codexEntryLines(p)
+	switch {
+	case e.inline:
+		return "", fmt.Errorf("its config.toml sets mcp_servers on one line; add [mcp_servers.claude-bridge] with command = %s and args = %s by hand", tomlString(p.Binary), want[3][len("args = "):])
+	case e.theirs:
 		return "", fmt.Errorf("its config.toml already has an MCP server named claude-bridge that setup did not write; take it out, then run setup again")
+	case e.table < 0:
+		out := strings.Join(lines, "")
+		if out != "" && !strings.HasSuffix(out, "\n") {
+			out += eol
+		}
+		if out != "" {
+			out += eol
+		}
+		return out + strings.Join(want, eol) + eol, nil
 	}
-	if reMcpServersLine.MatchString(rest) {
-		return "", fmt.Errorf(`its config.toml sets mcp_servers on one line; add [mcp_servers.claude-bridge] with command = %s and args = ["serve", "--codex"] by hand`, tomlString(p.Binary))
+	lines[e.from] = want[0] + lineEnd(lines[e.from])
+	var missing []string
+	for _, k := range []struct {
+		key, line string
+		ok        *regexp.Regexp
+	}{{"command", want[2], reTomlCommand}, {"args", want[3], reTomlArgs}} {
+		found := false
+		for i := e.table + 1; i < e.end && !found; i++ {
+			if m := reTomlKey.FindStringSubmatch(bare(lines[i])); m != nil && m[1] == k.key {
+				if !k.ok.MatchString(bare(lines[i])) {
+					return "", fmt.Errorf("its config.toml has the claude-bridge server's %s written in a way setup does not change; take the server out, then run setup again", k.key)
+				}
+				lines[i], found = k.line+lineEnd(lines[i]), true
+			}
+		}
+		if !found {
+			missing = append(missing, k.line+eol)
+		}
 	}
-	if rest != "" && !strings.HasSuffix(rest, "\n") {
-		rest += eol
+	if len(missing) > 0 {
+		if lineEnd(lines[e.table]) == "" {
+			lines[e.table] += eol
+		}
+		lines = append(lines[:e.table+1], append(missing, lines[e.table+1:]...)...)
 	}
-	if rest != "" {
-		rest += eol
-	}
-	return rest + want, nil
+	return strings.Join(lines, ""), nil
 }
 
 // codexPlan is what setup changes in Codex, when Codex is on this computer.
@@ -722,12 +875,12 @@ func planCodex(env Env, p Paths, install bool) (codexPlan, error) {
 	}
 	c.config, c.wantConfig, c.wantHooks = string(data), string(data), c.hooks
 	if !install {
-		c.wantConfig = WithoutCodexBlock(c.config)
+		c.wantConfig = WithoutCodexEntry(c.config)
 		c.wantHooks = cloneJSON(c.hooks).(*OMap)
 		dropBridgeHooks(c.wantHooks)
 		return c, nil
 	}
-	want, err := WithCodexBlock(c.config, p)
+	want, err := WithCodexEntry(c.config, p)
 	if err != nil {
 		c.problem = err.Error()
 		return c, nil

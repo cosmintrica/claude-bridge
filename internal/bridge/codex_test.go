@@ -292,7 +292,7 @@ func TestSetupAddsTheBridgeToCodexAndTakesItOutCleanly(t *testing.T) {
 	eq(t, Setup([]string{"--apply"}, env, &out), 0, out.String())
 	match(t, out.String(), `trust the claude-bridge hooks`)
 	data, _ = os.ReadFile(configFile)
-	eq(t, string(data), toml+"\r\n"+codexBlock(p, "\r\n"))
+	eq(t, string(data), toml+"\r\n"+strings.Join(codexEntryLines(p), "\r\n")+"\r\n")
 	match(t, string(data), "\\[mcp_servers\\.claude-bridge\\]\r\ncommand = \"\\S+claude-bridge(\\.exe)?\"\r\nargs = \\[\"serve\", \"--codex\"\\]\r\n")
 	hooks, err := readOrdered(hooksFile)
 	mustOK(t, err)
@@ -318,10 +318,20 @@ func TestSetupAddsTheBridgeToCodexAndTakesItOutCleanly(t *testing.T) {
 	backups, _ = os.ReadDir(filepath.Join(home, "backups"))
 	eq(t, len(backups), 1, "nothing to change: no new backup")
 
+	// Codex writes its trust in the hooks after the entry, and a tool's approval in it.
+	data, _ = os.ReadFile(configFile)
+	codexWrote := strings.Replace(string(data), "args = [\"serve\", \"--codex\"]\r\n",
+		"args = [\"serve\", \"--codex\"]\r\n\r\n[mcp_servers.claude-bridge.tools.who]\r\napproval_mode = \"approve\"\r\n\r\n[hooks.state.\"bridge:session_start:0:0\"]\r\ntrusted_hash = \"abc\"\r\n", 1)
+	mustOK(t, os.WriteFile(configFile, []byte(codexWrote), 0o644))
+	out.Reset()
+	eq(t, Setup([]string{"--apply"}, env, &out), 0, out.String())
+	match(t, out.String(), `config\.toml: no change`)
+	match(t, Doctor(env), `OK +Codex: MCP server "claude-bridge"`)
+
 	out.Reset()
 	eq(t, Setup([]string{"remove", "--apply"}, env, &out), 0, out.String())
 	data, _ = os.ReadFile(configFile)
-	eq(t, string(data), toml, "config.toml is as it was")
+	eq(t, string(data), toml+"\r\n[hooks.state.\"bridge:session_start:0:0\"]\r\ntrusted_hash = \"abc\"\r\n", "config.toml is as it was, with what Codex wrote outside the entry")
 	hooks, _ = readOrdered(hooksFile)
 	eq(t, sameJSON(hooks, parsed(t, theirs)), true, CompactJSON(hooks))
 }
@@ -341,19 +351,52 @@ func TestSetupLeavesACodexEntryItDidNotWriteAlone(t *testing.T) {
 	eq(t, os.IsNotExist(err), true, "no hooks without the server")
 }
 
-func TestTheCodexBlockComesOutAsItWentIn(t *testing.T) {
+func TestTheCodexEntryComesOutAsItWentInAndKeepsWhatCodexWrote(t *testing.T) {
 	p := PathsFor("/home/someone/.claude-bridge", "claude-bridge")
+	entry := strings.Join(codexEntryLines(p), "\n") + "\n"
 	for _, c := range [][2]string{{"", ""}, {"a = 1\n", "a = 1\n"}, {"a = 1\n\n", "a = 1\n\n"}, {"a = 1\r\n[t]\r\nb = 2\r\n", "a = 1\r\n[t]\r\nb = 2\r\n"},
 		{"a = 1", "a = 1\n"}} { // a last line without its line end gets one
-		with, err := WithCodexBlock(c[0], p)
+		with, err := WithCodexEntry(c[0], p)
 		mustOK(t, err)
-		again, err := WithCodexBlock(with, p)
+		again, err := WithCodexEntry(with, p)
 		mustOK(t, err)
 		eq(t, again, with, "a second run changes nothing")
-		eq(t, WithoutCodexBlock(with), c[1], "removed, the text is as it was: "+c[0])
+		eq(t, WithoutCodexEntry(with), c[1], "removed, the text is as it was: "+c[0])
 	}
-	later := "x = 1\n\n" + codexBlock(p, "\n") + "[projects.'/work']\ntrust_level = \"trusted\"\n"
-	eq(t, WithoutCodexBlock(later), "x = 1\n[projects.'/work']\ntrust_level = \"trusted\"\n", "what Codex wrote after the block stays")
-	_, err := WithCodexBlock("mcp_servers = { other = { command = \"x\" } }\n", p)
-	mustFail(t, err, `on one line`)
+
+	// Tables Codex puts after the entry stay; keys and sub-tables it puts in it stay until it goes.
+	later := "x = 1\n\n" + entry + "[projects.'/work']\ntrust_level = \"trusted\"\n"
+	eq(t, WithoutCodexEntry(later), "x = 1\n\n[projects.'/work']\ntrust_level = \"trusted\"\n")
+	moved := strings.Replace(entry, "command = "+tomlString(p.Binary), `command = "/old/place/claude-bridge"`, 1) +
+		"default_tools_approval_mode = \"approve\"\n\n[mcp_servers.claude-bridge.tools.who]\napproval_mode = \"approve\"\n"
+	updated, err := WithCodexEntry("a = 1\n\n"+moved, p)
+	mustOK(t, err)
+	eq(t, updated, "a = 1\n\n"+entry+"default_tools_approval_mode = \"approve\"\n\n[mcp_servers.claude-bridge.tools.who]\napproval_mode = \"approve\"\n", "only the program's place changes")
+	eq(t, WithoutCodexEntry(updated), "a = 1\n")
+	noArgs := "a = 1\n\n" + strings.Replace(entry, `args = ["serve", "--codex"]`+"\n", "enabled = false\n", 1)
+	fixed, err := WithCodexEntry(noArgs, p)
+	mustOK(t, err)
+	eq(t, fixed, "a = 1\n\n"+strings.Join(codexEntryLines(p)[:2], "\n")+"\n"+`args = ["serve", "--codex"]`+"\ncommand = "+tomlString(p.Binary)+"\nenabled = false\n")
+
+	// The first 0.5.0 build closed the entry with a line Codex may move past its own tables.
+	old := "x = 1\n\n# >>> claude-bridge (written by \"claude-bridge setup\"; \"claude-bridge setup remove\" takes it out)\n" +
+		strings.Join(codexEntryLines(p)[1:], "\n") + "\n[hooks.state.\"k\"]\ntrusted_hash = \"h\"\n# <<< claude-bridge\n"
+	now, err := WithCodexEntry(old, p)
+	mustOK(t, err)
+	eq(t, now, "x = 1\n\n"+entry+"[hooks.state.\"k\"]\ntrusted_hash = \"h\"\n")
+	eq(t, WithoutCodexEntry(old), "x = 1\n\n[hooks.state.\"k\"]\ntrusted_hash = \"h\"\n")
+
+	for text, want := range map[string]string{
+		"mcp_servers = { other = { command = \"x\" } }\n":                   `on one line`,
+		"[mcp_servers]\nclaude-bridge = { command = \"x\" }\n":              `setup did not write`,
+		"mcp_servers.claude-bridge.command = \"x\"\n":                       `setup did not write`,
+		"[mcp_servers.claude-bridge]\ncommand = \"theirs\"\n":               `setup did not write`,
+		"# claude-bridge setup\n[mcp_servers.claude-bridge]\nargs = [\n]\n": `written in a way setup does not change`,
+	} {
+		_, err := WithCodexEntry(text, p)
+		mustFail(t, err, want)
+		eq(t, WithoutCodexEntry(text) == text || strings.HasPrefix(text, "# claude-bridge setup"), true, "what setup did not write stays: "+text)
+	}
+	_, err = WithCodexEntry("[mcp_servers]\nother = { command = \"x\" }\n", p)
+	mustOK(t, err)
 }
