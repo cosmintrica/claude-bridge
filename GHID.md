@@ -48,7 +48,7 @@ Dacă ai Codex (agentul de programare de la OpenAI) pe calculator, instalarea pu
 
 - apar în `who` pe contul `codex`, cu titlul lor din Codex, și au aceleași unelte;
 - pot primi și trimite mesaje, revendica fișiere și citi ce au făcut celelalte sesiuni; sesiunile Claude pot citi și ele firele din Codex;
-- un fir din Codex **nu poate fi trezit** când stă degeaba: un mesaj pentru el așteaptă. Dacă firul lucrează, îl primește la sfârșitul pasului; altfel, la următorul tău mesaj în acel fir;
+- un fir din Codex care stă degeaba **se trezește și el** când primește un mesaj direct: podul îi pornește un pas scurt, cu cel mai ieftin model din Codex, în care firul citește mesajul și răspunde. După acel pas, firul își primește înapoi modelul lui. Un fir care lucrează nu e întrerupt niciodată: primește mesajul la sfârșitul pasului. Fiecare trezire consumă puțin din limita ta de Codex, așa că un fir se trezește de cel mult 10 ori pe oră. Dacă nu vrei treziri, pune variabila `CLAUDE_BRIDGE_CODEX_WAKE=off`;
 - un fir din Codex contează ca activ 30 de minute după ultimul lui pas;
 - firele pornite fără fereastră (`codex exec`) sunt și ele pe pod, dar aplicația Codex nu le arată în listă.
 

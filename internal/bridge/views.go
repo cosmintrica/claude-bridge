@@ -190,7 +190,7 @@ func WhoText(s *Store, env Env, selfKey string, includeClosed bool, now int64) (
 		lines = append(lines, "", HandoffsText(open, now))
 	}
 	if codex {
-		lines = append(lines, "", "send_message reaches any of them by name or [id]; an idle Claude session wakes up for it. What any session asked, ran, tested or saw: read_session.")
+		lines = append(lines, "", "send_message reaches any of them by name or [id], and an idle one wakes up for it. What any session asked, ran, tested or saw: read_session.")
 	} else {
 		lines = append(lines, "", "Live exchange with a running session: the built-in SendMessage to its name. What any session asked, ran, tested or saw: read_session.")
 	}
@@ -404,7 +404,7 @@ func AwarenessText(s *Store, selfKey string, now int64) (string, error) {
 		lines = append(lines, "Before you change files, check they are not claimed by another session, and claim yours.")
 	}
 	if me != nil && me.Entrypoint == CodexEntrypoint {
-		lines = append(lines, "read_session shows what any session on this computer was asked, ran, tested, changed or saw; send_message reaches any of them (an idle Claude session wakes up for it). Messages for you arrive at the end of your turn or with your user's next message.")
+		lines = append(lines, "read_session shows what any session on this computer was asked, ran, tested, changed or saw; send_message reaches any of them, and an idle one wakes up for it. Messages for you arrive at the end of your turn; when you are idle, the bridge wakes you for them with a short turn.")
 	} else {
 		lines = append(lines, "read_session shows what any session on this computer was asked, ran, tested, changed or saw; the built-in SendMessage reaches running sessions of every account.")
 	}

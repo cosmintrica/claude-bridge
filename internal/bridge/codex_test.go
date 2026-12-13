@@ -45,6 +45,7 @@ func writeCodexHome(t *testing.T) (string, string) {
 	}
 	lines := []any{
 		m{"timestamp": at(0), "type": "session_meta", "payload": m{"id": codexThreadID, "session_id": codexThreadID, "cwd": "/work/codex-forum", "source": "vscode", "git": m{"branch": "feature/codex"}}},
+		m{"timestamp": at(0), "type": "event_msg", "payload": m{"type": "task_started", "turn_id": "t1"}},
 		m{"timestamp": at(0), "type": "turn_context", "payload": m{"turn_id": "t1", "cwd": "/work/codex-forum"}},
 		item(1, m{"type": "UserMessage", "id": "u0", "content": []any{m{"type": "text", "text": "<environment_context>private context</environment_context>"}}}),
 		item(1, m{"type": "UserMessage", "id": "u1", "content": []any{m{"type": "text", "text": "Fix the codex forum tests"}}}),
@@ -59,6 +60,7 @@ func writeCodexHome(t *testing.T) (string, string) {
 		item(6, m{"type": "ImageView", "id": "i1", "path": "/work/codex-forum/shot.png"}),
 		item(7, m{"type": "UserMessage", "id": "u2", "content": []any{m{"type": "text", "text": "claude-bridge: 1 new message for you from other Claude sessions"}}}),
 		item(8, m{"type": "AgentMessage", "id": "a1", "phase": "final_answer", "content": []any{m{"type": "Text", "text": "Fixed: 4 of 4 tests pass."}}}),
+		m{"timestamp": at(9), "type": "event_msg", "payload": m{"type": "task_complete", "turn_id": "t1"}},
 	}
 	file := filepath.Join(day, "rollout-2026-12-13T10-00-00-"+codexThreadID+".jsonl")
 	writeLines(t, file, lines)
@@ -206,14 +208,14 @@ func TestCodexHooksJoinTellUnreadAddTheThreadGuardEditsAndContinueTheTurn(t *tes
 	text := hookOut(t, r)["additionalContext"].(string)
 	match(t, text, `^claude-bridge: you are Codex forum work \[55aa01\] on codex`)
 	match(t, text, `- Alpha \[a1\] · alpha@`)
-	match(t, text, `send_message reaches any of them .* Messages for you arrive at the end of your turn`)
+	match(t, text, `send_message reaches any of them, and an idle one wakes up for it\. Messages for you arrive at the end of your turn; when you are idle, the bridge wakes you`)
 	row, _ := h.s.Session(codexThreadID)
 	eq(t, []string{row.Entrypoint, row.Account, row.Via, row.Short, row.Project}, []string{CodexEntrypoint, CodexAccount, "mcp", "55aa01", "repo"})
 
 	_, err := h.s.Send(h.a, row, "Are the codex tests green?", true, 0, NowMS())
 	mustOK(t, err)
 	r = hook(t, "codex", codexInput("UserPromptSubmit", main, m{"prompt": "go on", "turn_id": "t2"}), env).wait(t)
-	match(t, hookOut(t, r)["additionalContext"].(string), `you have 1 unread message from other Claude sessions \(Alpha \[a1\] \(alpha@\)\)\. Read them with read_messages`)
+	match(t, hookOut(t, r)["additionalContext"].(string), `you have 1 unread message from other sessions \(Alpha \[a1\] \(alpha@\)\)\. Read them with read_messages`)
 	r = hook(t, "codex", codexInput("UserPromptSubmit", main, m{"prompt": "a task", "agent_id": "sub1", "agent_type": "worker"}), env).wait(t)
 	eq(t, []any{r.code, r.stdout}, []any{0, ""}, "a sub-agent's prompt is its thread's")
 
@@ -295,9 +297,9 @@ func TestTheServerCodexStartsKnowsTheThreadFromTheHookOrFromItsMeta(t *testing.T
 	mustOK(t, err)
 	eq(t, []string{unread[0].FromLabel, unread[0].Body}, []string{"Codex forum work [55aa01] (codex)", "Tests fixed"})
 
-	alpha := &Bridge{env: Env(env), Store: s, via: "mcp", Self: inputOf(a)}
+	alpha := &Bridge{env: Env(withEnv(env, CodexWakeEnv, "off")), Store: s, via: "mcp", Self: inputOf(a)}
 	answer := alpha.Call("send_message", map[string]any{"to": "55aa01", "text": "Are you done?"})
-	match(t, answer.Content[0]["text"].(string), `^Sent to Codex forum work \[55aa01\] \(codex\), message #2\. It is a Codex thread, which cannot be woken`)
+	match(t, answer.Content[0]["text"].(string), `^Sent to Codex forum work \[55aa01\] \(codex\), message #2\. It is an idle Codex thread the bridge cannot wake: waking Codex threads is off`)
 }
 
 func TestSetupAddsTheBridgeToCodexAndTakesItOutCleanly(t *testing.T) {

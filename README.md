@@ -8,7 +8,7 @@ An independent project, not made by or affiliated with Anthropic.
 
 ## Get it
 
-1. Download the program for your computer from [Releases](https://github.com/cosmintrica/claude-bridge/releases): `claude-bridge.exe` for Windows, `claude-bridge-mac-arm64` for Macs with Apple chips, `claude-bridge-mac-intel` for Intel Macs. Or build it yourself (see [Build](#build)).
+1. Download the program for your computer from [Releases](https://github.com/cosmintrica/claude-bridge/releases): `claude-bridge.exe` for Windows, `claude-bridge-mac-arm64` for Macs with Apple chips, `claude-bridge-mac-intel` for Intel Macs. Or, with Go 1.27 or newer, `go install github.com/cosmintrica/claude-bridge/cmd/claude-bridge@latest` (it lands in Go's `bin` folder), or build it yourself (see [Build](#build)).
 2. From the folder you downloaded it to, install it for every Claude Code session on the computer:
    ```
    claude-bridge setup            # shows what would change
@@ -52,13 +52,14 @@ When Codex (OpenAI's coding agent, its app or its CLI) is on the computer, `setu
 - A Codex thread shows in `who` on account `codex`, named by its title in Codex, and has the same tools. Its `[id]` is the end of its Codex id, since Codex ids start with the time they were made. It counts as active for 30 minutes after its last step, since Codex keeps nothing running between turns. Threads Codex runs without a window (`codex exec`) are on the bridge too; the Codex app does not list them.
 - Codex's server is shared, so a call tells which thread makes it: the PreToolUse hook adds the thread's id to the call, and the ids Codex puts in the call's `_meta` are a fallback.
 - An `apply_patch` of a file another active session claimed is refused, as Claude Code's edits are.
-- Codex cannot start a turn from outside, so a message for an idle Codex thread waits: the Stop hook continues a working thread with it at the end of its turn, and its user's next message mentions it. Claude sessions still wake up for a Codex thread's messages.
+- A direct message wakes an idle Codex thread too. Codex starts turns only for its own user, so the bridge starts one: a background `claude-bridge codex-wake` runs `codex exec resume` in the thread, read-only, with the newest small model Codex offers at low effort (never a legacy one), and the thread reads the message and answers it with `send_message`. Codex keeps a turn's model for the thread's next turns, so the bridge reads the thread's own model and effort first (from a `codex app-server` of its own) and puts them back right after.
+- A thread in a turn is never given one: its prompt hook and its conversation file tell the bridge when a turn runs, also one stopped midway. The Stop hook gives a working thread the message at the end of its turn; the background wake waits for that end and goes only if the message is still unread. One wake runs per thread at a time, at most one per 30 s and 10 an hour per thread, and each turn counts against the thread's Codex plan like any other. `CLAUDE_BRIDGE_CODEX_WAKE=off` turns waking off; set to a model's name, it picks the model of these turns.
 - `find_sessions` and `read_session` read Codex threads too, from `~/.codex/sessions`; sub-agents' threads are left out.
 - An MCP server named `claude-bridge` that setup did not write is left alone, and so is all of Codex then.
 
 ## How it works
 
-- The bridge is one program, `claude-bridge` (`claude-bridge.exe` on Windows), written in Go: `serve` is the MCP server, `hook <event>` the hooks, the other commands are for a terminal. It needs nothing else installed: SQLite comes with it ([modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), no C compiler).
+- The bridge is one program, `claude-bridge` (`claude-bridge.exe` on Windows), written in Go: `serve` is the MCP server, `hook <event>` the hooks, `codex-wake` the wake-up of a Codex thread, the other commands are for a terminal. It needs nothing else installed: SQLite comes with it ([modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), no C compiler).
 - Claude Code starts one server per session (stdio JSON-RPC). All of them share one SQLite file, `~/.claude-bridge/bridge.db` (`CLAUDE_BRIDGE_HOME` moves the home), in WAL mode. Schema changes are additive only, since several versions may run at once.
 - A server or hook finds its session from Claude Code's environment, the hook input and `~/.claude/sessions/<pid>.json` (name, folder, busy/idle). Desktop sessions are keyed by their record id, terminal sessions by their session id. A session is active while it checks in (server every 30 s, the background wait every 30 s).
 - Messages from other sessions are presented as information, never as instructions from the user.

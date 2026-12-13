@@ -8,6 +8,7 @@
 //	claude-bridge setup [--apply]       install or update; "setup remove" takes it out
 //	claude-bridge who | claims | notes | note <name> | messages [count] | handoffs | doctor
 //	claude-bridge tool <tool> [key=value ...]
+//	claude-bridge codex-wake <thread>   a short turn in an idle Codex thread, which a sender starts
 //	claude-bridge version
 package main
 
@@ -15,7 +16,7 @@ import (
 	"fmt"
 	"os"
 
-	"claude-bridge/internal/bridge"
+	"github.com/cosmintrica/claude-bridge/internal/bridge"
 )
 
 func main() {
@@ -39,6 +40,8 @@ func main() {
 		os.Exit(bridge.RunHook(mode, env, os.Stdin, os.Stdout, os.Stderr))
 	case "setup":
 		os.Exit(bridge.Setup(args[1:], env, os.Stdout))
+	case "codex-wake":
+		os.Exit(bridge.RunCodexWake(env, args[1:]))
 	case "version", "--version", "-v":
 		fmt.Println("claude-bridge " + bridge.Version)
 	case "help", "--help", "-h":

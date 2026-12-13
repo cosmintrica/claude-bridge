@@ -2,12 +2,14 @@ package bridge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -15,6 +17,14 @@ import (
 // The test binary also plays the processes Claude Code starts: a writer for
 // the concurrency test, the MCP server, a hook, a busy program.
 func TestMain(m *testing.M) {
+	// No test starts a real wake process for a Codex thread: one that would
+	// start shows as a file in the bridge's folder.
+	spawnCodexWake = func(key string) error {
+		if home := os.Getenv("CLAUDE_BRIDGE_HOME"); home != "" && strings.HasPrefix(home, os.TempDir()) {
+			return os.WriteFile(filepath.Join(home, "codex-wake-"+key), nil, 0o644)
+		}
+		return errors.New("the tests start no wake process")
+	}
 	if os.Getenv("BRIDGE_TEST_WRITER") != "" {
 		os.Exit(runWriter())
 	}

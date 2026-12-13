@@ -1,4 +1,4 @@
-module claude-bridge
+module github.com/cosmintrica/claude-bridge
 
 go 1.27.3
 

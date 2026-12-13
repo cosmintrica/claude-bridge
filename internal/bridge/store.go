@@ -544,6 +544,21 @@ func (s *Store) SetMeta(key, value string) error {
 	return err
 }
 
+// SwapMeta sets key to value only while it still holds old ("" when unset),
+// and tells whether it did.
+func (s *Store) SwapMeta(key, old, value string) (bool, error) {
+	swapped := false
+	err := s.tx(func() error {
+		cur, err := s.Meta(key)
+		if err != nil || cur != old {
+			return err
+		}
+		swapped = true
+		return s.SetMeta(key, value)
+	})
+	return swapped && err == nil, err
+}
+
 // ---- sessions ----
 
 const upsertSessionSQL = `INSERT INTO sessions (key, short, session_id, name, account, entrypoint, cwd, project, pid, first_seen, last_seen, via, transcript_path)
@@ -854,7 +869,7 @@ func (s *Store) TakeWake(key string, now int64) ([]Message, error) {
 		if me == nil || (me.LastWakeAt != 0 && now-me.LastWakeAt < WakeGapMS) {
 			return nil
 		}
-		lastHour, err := s.queryInt("SELECT COUNT(DISTINCT woke_at) AS n FROM receipts WHERE session_key = ? AND woke_at >= ?", key, now-3600_000)
+		lastHour, err := s.WakesSince(key, now-3600_000)
 		if err != nil {
 			return err
 		}
@@ -878,6 +893,17 @@ func (s *Store) TakeWake(key string, now int64) ([]Message, error) {
 		return nil, err
 	}
 	return rows, nil
+}
+
+// WakesSince is how many times messages woke the session since then.
+func (s *Store) WakesSince(key string, since int64) (int64, error) {
+	return s.queryInt("SELECT COUNT(DISTINCT woke_at) AS n FROM receipts WHERE session_key = ? AND woke_at >= ?", key, since)
+}
+
+// HasWake: direct messages wait to wake the session.
+func (s *Store) HasWake(key string) bool {
+	look, err := queryAll[Message](s, findWakeSQL, sql.Named("key", key))
+	return err == nil && len(look) > 0
 }
 
 func (s *Store) SetWaiter(key string, pid int64) error {

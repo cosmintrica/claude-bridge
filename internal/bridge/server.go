@@ -58,6 +58,9 @@ func serve(env Env, in io.Reader, out io.Writer, errOut io.Writer, codex bool) i
 		fmt.Fprintf(errOut, "claude-bridge could not open its storage: %v\n", err)
 		return 1
 	}
+	if codex {
+		noteCodexProgram(store) // Codex started this server: wake turns use the same program
+	}
 	var b *Bridge
 	call, instructions := toolCall(func(name string, args, meta map[string]any) ToolResult {
 		return codexCall(env, store, name, args, meta)
