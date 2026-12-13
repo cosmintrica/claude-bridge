@@ -144,7 +144,7 @@ func pathResource(abs string, dir bool, follow func(string) string) Resource {
 		repo.Main = follow(repo.Main)
 		key = "path:" + normPath(filepath.Join(repo.Main, rel))
 		var parts []string
-		for _, p := range []string{filepath.Base(repo.Main), strings.ReplaceAll(rel, `\`, "/")} {
+		for _, p := range []string{strings.TrimRight(folderName(repo.Main), `\/`), strings.ReplaceAll(rel, `\`, "/")} {
 			if p != "" {
 				parts = append(parts, p)
 			}

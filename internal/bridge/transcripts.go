@@ -427,6 +427,12 @@ func imagesOf(content any) []shot {
 
 // readEvents is everything readable in the last `want` bytes of a conversation file, in order.
 func readEvents(file string, want int64) ([]*event, convInfo, error) {
+	return readEventsOf(file, want, false)
+}
+
+// readEventsOf reads a conversation; sidechain: a sub-agent's own file, whose
+// every line is marked as a sub-agent's.
+func readEventsOf(file string, want int64, sidechain bool) ([]*event, convInfo, error) {
 	tail, err := readTail(file, want)
 	if err != nil {
 		return nil, convInfo{}, err
@@ -440,7 +446,7 @@ func readEvents(file string, want int64) ([]*event, convInfo, error) {
 			continue
 		}
 		typ := getStr(e, "type")
-		if skipTypes[typ] || truthy(e["isSidechain"]) {
+		if skipTypes[typ] || (!sidechain && truthy(e["isSidechain"])) {
 			continue
 		}
 		at := parseTime(getStr(e, "timestamp"))
@@ -1093,6 +1099,33 @@ func fit(items []string, sep string, max int) (kept []string, cut int) {
 	return items[i:], 0
 }
 
+// readWindow is the most of a conversation's end that read_session reads.
+var readWindow = int64(128 * mb)
+
+// claudeSubAgents is the work of a conversation's sub-agents, which Claude
+// Code keeps beside it: <conversation>/subagents/agent-<id>.jsonl, with the
+// sub-agent's task in agent-<id>.meta.json. From names the sub-agent.
+func claudeSubAgents(file string, want int64) [][]*event {
+	list, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(file, ".jsonl"), "subagents", "agent-*.jsonl"))
+	var out [][]*event
+	for _, sub := range list {
+		more, _, err := readEventsOf(sub, want, true)
+		if err != nil || len(more) == 0 {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(sub), ".jsonl"), "agent-")
+		var meta struct{ Description, AgentType string }
+		if data, err := os.ReadFile(strings.TrimSuffix(sub, ".jsonl") + ".meta.json"); err == nil && json.Unmarshal(data, &meta) == nil {
+			name = firstNonEmpty(oneLine(meta.Description, 60), meta.AgentType, name)
+		}
+		for _, e := range more {
+			e.From = "sub-agent " + name
+		}
+		out = append(out, more)
+	}
+	return out
+}
+
 // SessionDigest is the answer for read_session: text, plus screenshots when asked for.
 func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	if o.What == "" {
@@ -1119,8 +1152,9 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	case "images":
 		size = 24 * mb
 	case "files":
-		size = 128 * mb // the whole conversation: files add up
+		size = readWindow // the whole conversation: files add up
 	}
+	size = min(size, readWindow)
 	read, kind := readEvents, "Session"
 	if isCodexRollout(file) {
 		read, kind = readCodexEvents, "Codex thread"
@@ -1152,10 +1186,10 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 			items, older = views[want](events, o.Limit, o.Skip, o.Full)
 			enough = older
 		}
-		if enough || info.Read >= info.Size || size >= 128*mb {
+		if enough || info.Read >= info.Size || size >= readWindow {
 			break
 		}
-		size = min(size*4, 128*mb)
+		size = min(size*4, readWindow)
 	}
 	title := info.Title
 	if title == "" && isCodexRollout(file) {
@@ -1170,7 +1204,7 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	}
 	folder := "?"
 	if info.Cwd != "" {
-		folder = filepath.Base(info.Cwd)
+		folder = folderName(info.Cwd)
 	}
 	first += " · " + folder
 	if info.Branch != "" {
@@ -1237,20 +1271,24 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 		return Digest{Text: strings.Join(append(head, tail), "\n"), Images: out}, nil
 	}
 	if want == "files" {
-		var subs []string
+		var subs [][]*event // each sub-agent's work; From names it
 		if isCodexRollout(file) {
-			subs = codexSubAgents(file)
+			for _, sub := range codexSubAgents(file) {
+				more, _, err := readCodexEvents(sub, size)
+				if err != nil {
+					continue
+				}
+				head, _ := codexHead(sub)
+				for _, e := range more {
+					e.From = "sub-agent " + firstNonEmpty(head.Nick, codexShort(head.ID))
+				}
+				subs = append(subs, more)
+			}
+		} else {
+			subs = claudeSubAgents(file, size)
 		}
 		all := events
-		for _, sub := range subs {
-			more, _, err := readCodexEvents(sub, size)
-			if err != nil {
-				continue
-			}
-			head, _ := codexHead(sub)
-			for _, e := range more {
-				e.From = "sub-agent " + firstNonEmpty(head.Nick, codexShort(head.ID))
-			}
+		for _, more := range subs {
 			all = append(all, more...)
 		}
 		lines, older := filesView(all, info.Cwd, o.Limit, o.Skip)

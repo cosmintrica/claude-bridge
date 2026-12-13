@@ -30,7 +30,9 @@ import (
 )
 
 const (
-	waitFor   = 12 * time.Hour
+	// The Stop hook's own limit in the settings is 12 hours; the wait ends a
+	// little before, by itself, rather than being cut off by Claude Code.
+	waitFor   = 12*time.Hour - 5*time.Minute
 	pollEvery = 2 * time.Second
 	beatEvery = 30 * time.Second
 )
@@ -78,8 +80,43 @@ func cliCommand(env Env) string {
 	return p
 }
 
+// hookDeadline: Claude Code waits for the start and prompt hooks before the
+// session starts or the prompt goes in. They take a tenth of a second; on a
+// computer busy enough to make one take seconds, it answers nothing after
+// this (the session joins through its own tools all the same).
+const hookDeadline = 3 * time.Second
+
 // RunHook runs one hook; its exit code is what Claude Code sees.
-func RunHook(mode string, env Env, in io.Reader, out, errOut io.Writer) (code int) {
+func RunHook(mode string, env Env, in io.Reader, out, errOut io.Writer) int {
+	if mode == "start" || mode == "prompt" {
+		return withDeadline(hookDeadline, out, func(w io.Writer) int { return runHook(mode, env, in, w, errOut) })
+	}
+	return runHook(mode, env, in, out, errOut)
+}
+
+// withDeadline runs a hook and passes on its answer, or answers nothing and
+// ends with 0 when it takes longer than d (the program ends right after).
+func withDeadline(d time.Duration, out io.Writer, run func(io.Writer) int) int {
+	type answer struct {
+		code int
+		text []byte
+	}
+	done := make(chan answer, 1)
+	go func() {
+		var buf bytes.Buffer
+		code := run(&buf)
+		done <- answer{code, buf.Bytes()}
+	}()
+	select {
+	case a := <-done:
+		out.Write(a.text)
+		return a.code
+	case <-time.After(d):
+		return 0
+	}
+}
+
+func runHook(mode string, env Env, in io.Reader, out, errOut io.Writer) (code int) {
 	defer func() {
 		if recover() != nil {
 			code = 0

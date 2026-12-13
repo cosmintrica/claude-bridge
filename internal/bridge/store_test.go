@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -665,4 +666,149 @@ func TestAnExpiredClaimIsNotHandedOverAsHeldAndClaimsOfADeadSessionGo(t *testing
 	eq(t, len(theirs), 0, "a session not seen for days keeps no claims")
 	still, _ := s.QueryStrings("SELECT resource FROM claims WHERE owner_key = 'local_b'")
 	eq(t, len(still), 2)
+}
+
+// A terminal session's /clear gives it a new key: its claims, its messages
+// (read or not), its open handoffs and its status line come along.
+func TestASessionUnderANewKeyKeepsItsClaimsMessagesHandoffsAndStatus(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	t0 := NowMS()
+	b := join(t, s, "local_b", "Beta", "beta@", t0)
+	everyone, _ := s.Send(b, nil, "to everyone", true, 0, t0)
+	alpha, err := NewBridge(Env{"CLAUDE_CONFIG_DIR": t.TempDir(), "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_BRIDGE_SESSION": "before-clear"}, 1, s, "mcp")
+	mustOK(t, err)
+	mustOK(t, s.tx(func() error { // it joined before that message
+		_, err := s.exec("UPDATE sessions SET first_seen = ? WHERE key = 'before-clear'", t0-1000)
+		return err
+	}))
+	before, _ := s.Session("before-clear")
+	_, err = s.Claim(before, []Resource{mustRes(t)(TaskResource("deploy"))}, "", 0, t0)
+	mustOK(t, err)
+	_, err = s.SetStatus(before.Key, "deploying the site", t0)
+	mustOK(t, err)
+	waiting, _ := s.Send(b, before, "still there?", true, 0, t0)
+	seen, _ := s.Send(b, before, "seen already", true, 0, t0)
+	mustOK(t, s.MarkRead(before.Key, []int64{seen}, t0))
+	h, err := s.CreateHandoff(HandoffInput{From: before, Title: "Next steps", Body: "Next: x"}, t0)
+	mustOK(t, err)
+
+	alpha.env["CLAUDE_BRIDGE_SESSION"] = "after-clear"
+	mustOK(t, alpha.Heartbeat())
+	eq(t, alpha.Self.Key, "after-clear")
+	now := NowMS()
+	mine, _ := s.ClaimsOf("after-clear", now)
+	eq(t, claimLabels(mine), []string{"deploy"}, "its claims")
+	unread, _ := s.Unread("after-clear")
+	var ids []int64
+	for _, m := range unread {
+		ids = append(ids, m.ID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	eq(t, ids, []int64{everyone, waiting}, "what it had not read, and nothing it had")
+	open, _ := s.ListHandoffs(false)
+	eq(t, []any{len(open), open[0].ID, open[0].FromKey}, []any{1, h, "after-clear"}, "its handoff")
+	after, _ := s.Session("after-clear")
+	eq(t, after.Status, "deploying the site")
+	gone, _ := s.Session("before-clear")
+	eq(t, gone.ClosedAt > 0, true, "the old key is closed")
+	left, _ := s.QueryStrings("SELECT count(*) FROM receipts WHERE session_key = 'before-clear'")
+	eq(t, left, []string{"0"})
+}
+
+// A whole number is a whole number: no text, fraction or huge value read as one.
+func TestNumbersOfMessagesNotesAndHandoffsMustBeWholeNumbers(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	a := join(t, s, "local_a1", "Alpha", "alpha@", 0)
+	join(t, s, "local_b2", "Beta", "beta@", 0)
+	alpha := &Bridge{env: Env{}, Store: s, via: "mcp", Self: inputOf(a)}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		name string
+	}{
+		{"send_message", map[string]any{"to": "b2", "text": "hi", "reply_to": "abc"}, "reply_to"},
+		{"send_message", map[string]any{"to": "b2", "text": "hi", "reply_to": 1e300}, "reply_to"},
+		{"write_note", map[string]any{"name": "plan", "text": "x", "if_version": 1.5}, "if_version"},
+		{"take_handoff", map[string]any{"id": "-1e19"}, "id"},
+		{"cancel_handoff", map[string]any{"id": "two"}, "id"},
+	} {
+		r := alpha.Call(c.tool, c.args)
+		eq(t, r.IsError, true, c.tool)
+		eq(t, r.Content[0]["text"], `"`+c.name+`" is a whole number.`, c.tool)
+	}
+	eq(t, alpha.Call("send_message", map[string]any{"to": "b2", "text": "hi", "reply_to": "7"}).IsError, false, "a number written as text")
+}
+
+func TestANameWithBracketsIsFoundWholeAndSessionsSharingAnIDAreToldApart(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	join(t, s, "local_1a2b3c4d-1111", "Fix [ui]", "", 0)
+	join(t, s, "local_abc999aa-2222", "Other work", "", 0)
+	now := NowMS()
+	hit, err := s.Resolve("fix [UI]", now)
+	mustOK(t, err)
+	eq(t, hit.Key, "local_1a2b3c4d-1111", "the whole name")
+	hit, err = s.Resolve("Whatever it was called [abc999]", now)
+	mustOK(t, err)
+	eq(t, hit.Key, "local_abc999aa-2222", "a name as who writes it: its [id]")
+
+	// Two Codex threads from before 0.5.0 with the same start of their id as [id].
+	for _, id := range []string{"019b2f00-aaaa-7000-8000-000000000001", "019b2f00-aaaa-7000-8000-000000000002"} {
+		join(t, s, id, "Codex work", "codex", 0, func(in *SessionInput) { in.Short, in.Entrypoint = "019b2f", CodexEntrypoint })
+	}
+	_, err = s.Resolve("Codex work", now)
+	mustFail(t, err, `^"Codex work" matches several sessions: Codex work \[019b2f\] \(key 019b2f00-aaaa-7000-8000-00000000000[12]\); Codex work \[019b2f\] \(key 019b2f00-aaaa-7000-8000-00000000000[12]\)\. Use the \[id\], or the key where two share an \[id\]\.$`)
+	done, err := s.Tidy(now)
+	mustOK(t, err)
+	eq(t, done, true)
+	shorts, _ := s.QueryStrings("SELECT short FROM sessions WHERE entrypoint = 'codex' ORDER BY key")
+	eq(t, shorts, []string{"000001", "000002"}, "the housekeeping gives them the end of their id")
+	_, err = s.UpsertSession(SessionInput{Key: "019b2f00-aaaa-7000-8000-000000000003", Short: "019b2f", Entrypoint: CodexEntrypoint}, now)
+	mustOK(t, err)
+	_, err = s.UpsertSession(SessionInput{Key: "019b2f00-aaaa-7000-8000-000000000003", Short: codexShort("019b2f00-aaaa-7000-8000-000000000003"), Entrypoint: CodexEntrypoint}, now)
+	mustOK(t, err)
+	row, _ := s.Session("019b2f00-aaaa-7000-8000-000000000003")
+	eq(t, row.Short, "000003", "a thread met again gets its [id] at once")
+}
+
+// A note deleted and written again goes on from its last version, so the
+// version a session read earlier never matches a different text.
+func TestANoteWrittenAgainAfterADeleteKeepsCounting(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	now := NowMS()
+	for _, text := range []string{"one", "two"} {
+		_, err := s.WriteNote(NoteWrite{Name: "Plan", Text: text, By: "Alpha"}, now)
+		mustOK(t, err)
+	}
+	_, err := s.WriteNote(NoteWrite{Name: "plan", Mode: "delete", By: "Alpha"}, now)
+	mustOK(t, err)
+	two := int64(2)
+	_, err = s.WriteNote(NoteWrite{Name: "PLAN", Text: "stale write", IfVersion: &two, By: "Beta"}, now)
+	mustFail(t, err, "version 0, not 2")
+	again, err := s.WriteNote(NoteWrite{Name: "Plan", Text: "three", By: "Alpha"}, now)
+	mustOK(t, err)
+	eq(t, again.Version, int64(3))
+	left, _ := s.QueryStrings("SELECT count(*) FROM meta WHERE key LIKE 'note_deleted:%'")
+	eq(t, left, []string{"0"}, "nothing left behind")
+}
+
+func TestTheHousekeepingDropsReadMarksOfSessionsThatAreGone(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	now := NowMS()
+	a := join(t, s, "local_a", "Alpha", "alpha@", now)
+	b := join(t, s, "local_b", "Beta", "beta@", now)
+	id, _ := s.Send(a, b, "hi", true, 0, now)
+	mustOK(t, s.MarkRead(b.Key, []int64{id}, now))
+	mustOK(t, s.tx(func() error {
+		_, err := s.exec("DELETE FROM sessions WHERE key = 'local_b'")
+		return err
+	}))
+	_, err := s.Tidy(now)
+	mustOK(t, err)
+	left, _ := s.QueryStrings("SELECT count(*) FROM receipts")
+	eq(t, left, []string{"0"})
 }

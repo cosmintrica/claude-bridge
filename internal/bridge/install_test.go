@@ -354,3 +354,20 @@ func TestFilesSavedWithAByteOrderMarkAreReadAndKeepIt(t *testing.T) {
 	toml, _ := os.ReadFile(filepath.Join(codex, "config.toml"))
 	eq(t, string(toml), entry, "its own table is found under the mark: nothing to change, no second table")
 }
+
+// JavaScript writes half of an emoji (from cut text) as \ud83d, which a Go
+// string would turn into U+FFFD: such strings are written back as they were.
+func TestHalfAnEmojiInASettingsFileIsWrittenBackAsItWas(t *testing.T) {
+	file := filepath.Join(t.TempDir(), ".claude.json")
+	original := "{\n  \"cut\": \"start of a prompt \\ud83d\",\n  \"end\": \"\\ude00 rest\",\n  \"list\": [\n    \"a whole one 😀 stays\",\n    \"tab\\t\\\\ud83d is text\"\n  ]\n}\n"
+	mustOK(t, os.WriteFile(file, []byte(original), 0o644))
+	s, err := readOrdered(file)
+	mustOK(t, err)
+	cut, _ := s.Get("cut")
+	eq(t, CompactJSON(cut), `"start of a prompt \ud83d"`)
+	list, _ := s.Get("list")
+	eq(t, list.([]any)[1], "tab\t\\ud83d is text", "a backslash before u is text")
+	mustOK(t, writeJSONLike(file, s))
+	again, _ := os.ReadFile(file)
+	eq(t, string(again), original)
+}

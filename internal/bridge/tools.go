@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
-const Version = "0.6.4"
+const Version = "0.6.5"
 
 var Instructions = strings.Join([]string{
 	"claude-bridge links the Claude Code sessions on this computer, across every Claude account (each Desktop window and the terminal).",
@@ -205,6 +204,16 @@ func boolArg(v any) bool {
 	return false
 }
 
+// intArg reads a whole number such as a message or handoff number; anything
+// else is refused, rather than read as a huge negative number.
+func intArg(v any, name string) (int64, error) {
+	n := toNumber(v)
+	if math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) || math.Abs(n) > 1<<53 {
+		return 0, errs(`"` + name + `" is a whole number.`)
+	}
+	return int64(n), nil
+}
+
 func clamp(v any, min, max, dflt int) int {
 	n := toNumber(v)
 	if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
@@ -272,16 +281,20 @@ func NewBridge(env Env, ppid int64, store *Store, via string) (*Bridge, error) {
 // active list and picks up a new name (the session title can change).
 func (b *Bridge) Heartbeat() error {
 	next := DetectSelf(b.env, b.ppid, Hint{})
+	in := next
+	in.Via = b.via
+	if _, err := b.Store.UpsertSession(in, NowMS()); err != nil {
+		return err
+	}
 	if next.Key != b.Self.Key {
-		if err := b.Store.CloseSession(b.Self.Key, NowMS()); err != nil {
+		// The same session under a new key (a terminal session's /clear, or its
+		// record found at last): its claims and messages come along.
+		if err := b.Store.MoveSession(b.Self.Key, next.Key, NowMS()); err != nil {
 			return err
 		}
 	}
 	b.Self = next
-	in := next
-	in.Via = b.via
-	_, err := b.Store.UpsertSession(in, NowMS())
-	return err
+	return nil
 }
 
 func (b *Bridge) Close() error { return b.Store.CloseSession(b.Self.Key, NowMS()) }
@@ -499,7 +512,9 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			}
 			var replyTo int64
 			if a["reply_to"] != nil {
-				replyTo = int64(toNumber(a["reply_to"]))
+				if replyTo, err = intArg(a["reply_to"], "reply_to"); err != nil {
+					return nil, err
+				}
 			}
 			id, err := s.Send(from, target, jsString(a["text"]), wake, replyTo, now)
 			if err != nil {
@@ -584,7 +599,10 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			}
 			var ifVersion *int64
 			if a["if_version"] != nil {
-				v := int64(toNumber(a["if_version"]))
+				v, err := intArg(a["if_version"], "if_version")
+				if err != nil {
+					return nil, err
+				}
 				ifVersion = &v
 			}
 			mine, err := b.me()
@@ -774,7 +792,11 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			r, err := s.TakeHandoff(int64(toNumber(a["id"])), mine, NowMS())
+			id, err := intArg(a["id"], "id")
+			if err != nil {
+				return nil, err
+			}
+			r, err := s.TakeHandoff(id, mine, NowMS())
 			if err != nil {
 				return nil, err
 			}
@@ -807,7 +829,11 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			h, err := s.CancelHandoff(int64(toNumber(a["id"])), mine, NowMS())
+			id, err := intArg(a["id"], "id")
+			if err != nil {
+				return nil, err
+			}
+			h, err := s.CancelHandoff(id, mine, NowMS())
 			if err != nil {
 				return nil, err
 			}
@@ -912,7 +938,7 @@ func (b *Bridge) findSessions(a map[string]any) (any, error) {
 		}
 		folder := "?"
 		if c.Cwd != "" {
-			folder = filepath.Base(c.Cwd)
+			folder = folderName(c.Cwd)
 		}
 		branch := ""
 		if c.Branch != "" && c.Branch != "HEAD" {

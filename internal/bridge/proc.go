@@ -52,6 +52,25 @@ func isCodexProgram(name string) bool {
 	return base == "codex" || strings.HasPrefix(base, "codex-x86_64") || strings.HasPrefix(base, "codex-aarch64")
 }
 
+// isClaudeProgram: the name is Claude Code's program.
+func isClaudeProgram(name string) bool {
+	return strings.TrimSuffix(strings.ToLower(filepath.Base(strings.ReplaceAll(name, `\`, "/"))), ".exe") == "claude"
+}
+
+// sessionProcess is the Claude Code program this process runs under: its
+// parent, or the nearest of the parent's own parents (a hook runs through
+// shells); the parent itself when none of them is Claude Code.
+func sessionProcess(ppid int64) int64 {
+	if isClaudeProgram(processPath(ppid)) {
+		return ppid
+	}
+	list, _ := processes()
+	if p := ancestorOf(ppid, list, isClaudeProgram); p != 0 {
+		return p
+	}
+	return ppid
+}
+
 // codexAncestor is the Codex program that started this process, directly or
 // through a shell: for a hook, the one running its thread's turn; 0 when none.
 func codexAncestor() int64 {

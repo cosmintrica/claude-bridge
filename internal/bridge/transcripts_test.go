@@ -491,3 +491,46 @@ func TestAMovedProjectsConversationsAreFoundOnceAndTheNewestCopyIsRead(t *testin
 		match(t, r.Content[0]["text"].(string), regexp.QuoteMeta(want))
 	}
 }
+
+// Newer Claude Code keeps each sub-agent's work in its own file beside the
+// conversation; the files view counts it, with the sub-agent's task in brackets.
+func TestTheFilesViewCountsTheWorkOfClaudesSubAgents(t *testing.T) {
+	file := writeConversation(t, t.TempDir())
+	dir := filepath.Join(strings.TrimSuffix(file, ".jsonl"), "subagents")
+	mustOK(t, os.MkdirAll(dir, 0o755))
+	at := time.Now().Add(-5 * time.Second).UTC().Format(time.RFC3339)
+	type m = map[string]any
+	lines := []string{
+		jsonLine(t, m{"type": "user", "isSidechain": true, "agentId": "a1b2c3", "message": m{"role": "user", "content": "Fix the styles"}, "timestamp": at, "cwd": "/work/forum"}),
+		jsonLine(t, m{"type": "assistant", "isSidechain": true, "agentId": "a1b2c3", "message": m{"content": []any{
+			m{"type": "tool_use", "id": "s1", "name": "Write", "input": m{"file_path": "/work/forum/src/style.css", "content": "x"}}}}, "timestamp": at}),
+	}
+	mustOK(t, os.WriteFile(filepath.Join(dir, "agent-a1b2c3.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
+	mustOK(t, os.WriteFile(filepath.Join(dir, "agent-a1b2c3.meta.json"), []byte(`{"agentType":"general-purpose","description":"Fix the styles"}`), 0o644))
+	text := digest(t, file, DigestOptions{What: "files"}).Text
+	match(t, text, `With the work of its 1 sub-agent \(names in brackets\)\.`)
+	match(t, text, `Changed \(2\):\n(\d\d-\d\d )?\d\d:\d\d /work/forum/src/style\.css \[sub-agent Fix the styles\]\n(\d\d-\d\d )?\d\d:\d\d /work/forum/src/posts\.js\n`)
+}
+
+// read_session reads at most readWindow of a conversation's end, whatever it looks for.
+func TestScreenshotsOlderThanTheReadWindowAreNotRead(t *testing.T) {
+	file := writeConversation(t, t.TempDir())
+	type m = map[string]any
+	var later []string
+	for range 40 { // later work, after the screenshot
+		later = append(later, jsonLine(t, m{"type": "assistant", "message": m{"content": []any{m{"type": "text", "text": strings.Repeat("later work ", 20)}}},
+			"timestamp": time.Now().UTC().Format(time.RFC3339)}))
+	}
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0)
+	mustOK(t, err)
+	_, err = f.WriteString(strings.Join(later, "\n") + "\n")
+	f.Close()
+	mustOK(t, err)
+	defer func(was int64) { readWindow = was }(readWindow)
+	readWindow = 4096
+	r := digest(t, file, DigestOptions{What: "images"})
+	eq(t, len(r.Images), 0)
+	match(t, r.Text, `No screenshots in the part read\.`)
+	readWindow = mb
+	eq(t, len(digest(t, file, DigestOptions{What: "images"}).Images), 1, "a window that reaches it")
+}

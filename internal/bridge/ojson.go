@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 )
 
 // OMap is a JSON object that keeps its keys in the order they came, as a
@@ -71,6 +72,9 @@ func (m *OMap) MarshalJSON() ([]byte, error) {
 
 func writeJSONValue(buf *bytes.Buffer, v any) error {
 	switch x := v.(type) {
+	case rawString:
+		buf.WriteString(string(x))
+		return nil
 	case *OMap:
 		b, err := x.MarshalJSON()
 		if err != nil {
@@ -114,7 +118,7 @@ func CompactJSON(v any) string {
 func ParseOrdered(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	v, err := parseOrderedValue(dec)
+	v, err := parseOrderedValue(dec, data)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +128,28 @@ func ParseOrdered(data []byte) (any, error) {
 	return v, nil
 }
 
-func parseOrderedValue(dec *json.Decoder) (any, error) {
+// rawString is a string kept as its JSON text: one with half of a UTF-16
+// surrogate pair (JavaScript writes those, from a cut emoji), which a Go
+// string cannot hold and would write back as U+FFFD.
+type rawString string
+
+func parseOrderedValue(dec *json.Decoder, data []byte) (any, error) {
+	at := int(dec.InputOffset())
+	for at < len(data) && bytes.IndexByte([]byte(" \t\r\n,:"), data[at]) >= 0 {
+		at++
+	}
+	if at < len(data) && data[at] == '"' {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if loneSurrogate(raw) {
+			return rawString(raw), nil
+		}
+		var text string
+		err := json.Unmarshal(raw, &text)
+		return text, err
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -142,7 +167,7 @@ func parseOrderedValue(dec *json.Decoder) (any, error) {
 				return nil, err
 			}
 			key, _ := kt.(string)
-			v, err := parseOrderedValue(dec)
+			v, err := parseOrderedValue(dec, data)
 			if err != nil {
 				return nil, err
 			}
@@ -153,7 +178,7 @@ func parseOrderedValue(dec *json.Decoder) (any, error) {
 	case '[':
 		list := []any{}
 		for dec.More() {
-			v, err := parseOrderedValue(dec)
+			v, err := parseOrderedValue(dec, data)
 			if err != nil {
 				return nil, err
 			}
@@ -163,6 +188,34 @@ func parseOrderedValue(dec *json.Decoder) (any, error) {
 		return list, err
 	}
 	return nil, fmt.Errorf("unexpected %v", d)
+}
+
+// loneSurrogate: the JSON text of a string escapes half of a surrogate pair.
+func loneSurrogate(raw []byte) bool {
+	half := func(i int) uint64 { // the \uXXXX at i, or 0
+		if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+			return 0
+		}
+		n, _ := strconv.ParseUint(string(raw[i+2:i+6]), 16, 32)
+		return n
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		switch n := half(i); {
+		case n >= 0xD800 && n < 0xDC00:
+			if low := half(i + 6); low < 0xDC00 || low >= 0xE000 {
+				return true
+			}
+			i += 11
+		case n >= 0xDC00 && n < 0xE000:
+			return true
+		default:
+			i++ // the escaped character
+		}
+	}
+	return false
 }
 
 // cloneJSON copies a value read by ParseOrdered.

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -71,8 +72,10 @@ func processStarted(pid int64) int64 {
 	return t.UnixMilli()
 }
 
-// linuxBootTime is when Linux started (unix seconds), or 0.
-func linuxBootTime() int64 {
+// linuxBootTime is when Linux started (unix seconds), or 0. Read once: Linux
+// moves it when the clock is set, and the same process must keep the same
+// start time for as long as this program watches it.
+var linuxBootTime = sync.OnceValue(func() int64 {
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0
@@ -84,7 +87,7 @@ func linuxBootTime() int64 {
 		}
 	}
 	return 0
-}
+})
 
 // processes is every running process; false when they cannot be listed.
 func processes() ([]procInfo, bool) {

@@ -4,7 +4,9 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -340,4 +342,26 @@ func TestAFileReachedThroughAJunctionIsOneClaim(t *testing.T) {
 		mustOK(t, err)
 	}
 	eq(t, []any{edit(moved).stdout, edit(main).stdout}, []any{"", ""}, "released: both paths are free")
+}
+
+// Claude Code waits for the start and prompt hooks: one that takes too long
+// answers nothing rather than hold the session up.
+func TestAHookThatTakesTooLongAnswersNothingRatherThanHoldTheSessionUp(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	var out bytes.Buffer
+	began := time.Now()
+	code := withDeadline(100*time.Millisecond, &out, func(w io.Writer) int {
+		<-release
+		io.WriteString(w, "too late")
+		return 2
+	})
+	eq(t, []any{code, out.String()}, []any{0, ""})
+	eq(t, time.Since(began) < 5*time.Second, true, "it did not wait for the work")
+	code = withDeadline(5*time.Second, &out, func(w io.Writer) int {
+		io.WriteString(w, "in time")
+		return 0
+	})
+	eq(t, []any{code, out.String()}, []any{0, "in time"})
+	eq(t, waitFor < 43200*time.Second, true, "the waiting hook ends before the 12 hours its settings give it")
 }

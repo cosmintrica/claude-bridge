@@ -576,6 +576,7 @@ func (s *Store) SwapMeta(key, old, value string) (bool, error) {
 const upsertSessionSQL = `INSERT INTO sessions (key, short, session_id, name, account, entrypoint, cwd, project, pid, first_seen, last_seen, via, transcript_path)
       VALUES (:key, :short, :session_id, :name, :account, :entrypoint, :cwd, :project, :pid, :now, :now, :via, :transcript_path)
       ON CONFLICT(key) DO UPDATE SET
+        short = excluded.short,
         session_id = COALESCE(excluded.session_id, session_id),
         name = COALESCE(excluded.name, name),
         account = CASE WHEN excluded.account IS NULL OR excluded.account = 'unknown' THEN COALESCE(account, excluded.account) ELSE excluded.account END,
@@ -642,6 +643,37 @@ func (s *Store) CloseSession(key string, now int64) error {
 	return err
 }
 
+// MoveSession: the session that was oldKey goes on as newKey. Its claims, its
+// direct messages (read or not), its open handoffs and its status line come
+// along, and the old row closes.
+func (s *Store) MoveSession(oldKey, newKey string, now int64) error {
+	if oldKey == newKey {
+		return nil
+	}
+	return s.tx(func() error {
+		for _, q := range []string{
+			"UPDATE claims SET owner_key = ? WHERE owner_key = ?",
+			"UPDATE messages SET to_key = ? WHERE to_key = ?",
+			"UPDATE OR IGNORE receipts SET session_key = ? WHERE session_key = ?",
+			"UPDATE handoffs SET from_key = ? WHERE from_key = ? AND status = 'open'",
+			`UPDATE sessions SET (status, status_at) = (SELECT status, status_at FROM sessions WHERE key = ?2)
+			  WHERE key = ?1 AND status IS NULL`,
+			// Messages to everyone since it first joined stay unread for it.
+			`UPDATE sessions SET first_seen = MIN(first_seen, COALESCE((SELECT first_seen FROM sessions WHERE key = ?2), first_seen)),
+			  told_at = COALESCE(told_at, (SELECT told_at FROM sessions WHERE key = ?2)) WHERE key = ?1`,
+		} {
+			if _, err := s.exec(q, newKey, oldKey); err != nil {
+				return err
+			}
+		}
+		if _, err := s.exec("DELETE FROM receipts WHERE session_key = ?", oldKey); err != nil {
+			return err
+		}
+		_, err := s.exec("UPDATE sessions SET closed_at = ? WHERE key = ?", now, oldKey)
+		return err
+	})
+}
+
 // dropClaimsOfClosed: a session coming back after a real close starts without
 // the claims it had.
 func (s *Store) dropClaimsOfClosed(key string, now int64) error {
@@ -697,17 +729,25 @@ var reBracketID = regexp.MustCompile(`(?i)\[([0-9a-z]{3,})\]\s*$`)
 // Resolve finds a session by [id], full id, name, or the start of one of them.
 func (s *Store) Resolve(target string, now int64) (*Session, error) {
 	q := jsTrim(target)
-	if m := reBracketID.FindStringSubmatch(q); m != nil {
-		q = m[1]
-	}
 	if q == "" {
 		return nil, errs("Say who the message is for: a session name, its [id] from `who`, or \"all\".")
 	}
-	lower := strings.ToLower(q)
 	all, err := queryAll[Session](s, "SELECT * FROM sessions ORDER BY last_seen DESC")
 	if err != nil {
 		return nil, err
 	}
+	// "Name [id]" as `who` writes it means the [id], unless a session's whole
+	// name ends in brackets ("Fix [ui]").
+	if m := reBracketID.FindStringSubmatch(q); m != nil {
+		named := false
+		for i := range all {
+			named = named || (all[i].Name != "" && strings.ToLower(all[i].Name) == strings.ToLower(q))
+		}
+		if !named {
+			q = m[1]
+		}
+	}
+	lower := strings.ToLower(q)
 	pick := func(match func(r *Session) bool) (*Session, []Session) {
 		var rows []Session
 		for i := range all {
@@ -747,14 +787,24 @@ func (s *Store) Resolve(target string, now int64) (*Session, error) {
 		return nil, errs("No session matches \"" + target + "\". Use `who` to see names and [ids].")
 	}
 	if ambiguous != nil {
+		shorts := map[string]int{}
+		for i := range ambiguous {
+			shorts[ambiguous[i].Short]++
+		}
 		var names []string
+		use := "Use the [id]."
 		for i := range ambiguous {
 			if i == 6 {
 				break
 			}
-			names = append(names, Label(&ambiguous[i]))
+			name := Label(&ambiguous[i])
+			if shorts[ambiguous[i].Short] > 1 { // the same [id]: only the whole key tells them apart
+				name += " (key " + ambiguous[i].Key + ")"
+				use = "Use the [id], or the key where two share an [id]."
+			}
+			names = append(names, name)
 		}
-		return nil, errs("\"" + target + "\" matches several sessions: " + strings.Join(names, "; ") + ". Use the [id].")
+		return nil, errs("\"" + target + "\" matches several sessions: " + strings.Join(names, "; ") + ". " + use)
 	}
 	return hit, nil
 }
@@ -1000,6 +1050,12 @@ func (s *Store) WriteNote(w NoteWrite, now int64) (NoteResult, error) {
 			if _, err := s.exec("DELETE FROM notes WHERE name = ?", n); err != nil {
 				return err
 			}
+			// A note written again under this name goes on from this version,
+			// so a version once read never means two different texts.
+			if _, err := s.exec(`INSERT INTO meta (key, value) VALUES ('note_deleted:' || lower(?), ?)
+			  ON CONFLICT(key) DO UPDATE SET value = excluded.value`, n, strconv.FormatInt(have, 10)); err != nil {
+				return err
+			}
 			out = NoteResult{Name: cur.Name, Version: have, Deleted: true}
 			return nil
 		}
@@ -1026,6 +1082,18 @@ func (s *Store) WriteNote(w NoteWrite, now int64) (NoteResult, error) {
 		name := n
 		if cur != nil {
 			name = cur.Name
+		} else {
+			gone, err := s.QueryStrings("SELECT value FROM meta WHERE key = 'note_deleted:' || lower(?)", n)
+			if err != nil {
+				return err
+			}
+			if len(gone) > 0 {
+				last, _ := strconv.ParseInt(gone[0], 10, 64)
+				version = max(have, last) + 1
+				if _, err := s.exec("DELETE FROM meta WHERE key = 'note_deleted:' || lower(?)", n); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := s.exec(`INSERT INTO notes (name, body, version, updated_at, updated_by) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET body = excluded.body, version = excluded.version,
@@ -1343,6 +1411,23 @@ func (s *Store) Tidy(now int64) (bool, error) {
 		} {
 			if _, err := s.exec(q, old); err != nil {
 				return err
+			}
+		}
+		// Read marks of sessions that are gone.
+		if _, err := s.exec("DELETE FROM receipts WHERE session_key NOT IN (SELECT key FROM sessions)"); err != nil {
+			return err
+		}
+		// Codex threads met before 0.5.0 have the start of their id as [id],
+		// which the threads of the same hours share; now it is the end.
+		threads, err := queryAll[Session](s, "SELECT * FROM sessions WHERE entrypoint = ?", CodexEntrypoint)
+		if err != nil {
+			return err
+		}
+		for _, t := range threads {
+			if want := codexShort(t.Key); t.Short != want {
+				if _, err := s.exec("UPDATE sessions SET short = ? WHERE key = ?", want, t.Key); err != nil {
+					return err
+				}
 			}
 		}
 		return s.SetMeta("tidied_at", strconv.FormatInt(now, 10))

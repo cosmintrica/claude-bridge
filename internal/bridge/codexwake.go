@@ -288,10 +288,15 @@ var spawnCodexWake = func(key string) error {
 }
 
 // noteCodexProgram remembers the Codex program that started this process (the
-// bridge's server or hook), for wake turns: Codex's app keeps it off the PATH.
+// bridge's server, or a hook through a shell), for wake turns: Codex's app
+// keeps it off the PATH.
 func noteCodexProgram(store *Store) {
-	p := processPath(int64(os.Getppid()))
-	if p == "" || !strings.HasPrefix(strings.ToLower(filepath.Base(p)), "codex") {
+	pid := codexAncestor()
+	if pid == 0 {
+		return
+	}
+	p := processPath(pid)
+	if p == "" {
 		return
 	}
 	if old, _ := store.Meta(codexProgramMetaKey); old != p {

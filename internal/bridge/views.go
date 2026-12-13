@@ -4,7 +4,6 @@ package bridge
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -179,7 +178,7 @@ func WhoText(s *Store, env Env, selfKey string, includeClosed bool, now int64) (
 		for _, rec := range outside {
 			folder := "?"
 			if rec.Cwd != "" {
-				folder = filepath.Base(rec.Cwd)
+				folder = folderName(rec.Cwd)
 			}
 			lines = append(lines, "- "+orUnnamed(rec.Name)+" · "+EntrypointLabel(rec.Entrypoint)+" · "+folder+" · "+orQ(rec.Status))
 		}
