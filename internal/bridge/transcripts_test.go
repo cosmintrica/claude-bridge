@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -367,5 +370,65 @@ func TestABareIDNeverPicksARunningSessionAndAHugeSkipIsSafe(t *testing.T) {
 	}
 	for v, want := range map[any]bool{true: true, "true": true, "1": true, 1.0: true, false: false, "false": false, "": false, nil: false} {
 		eq(t, boolArg(v), want, fmt.Sprint(v))
+	}
+}
+
+// linkDir makes link point to the folder target: a symbolic link or, on
+// Windows without the right to make one, a junction.
+func linkDir(t *testing.T, link, target string) {
+	t.Helper()
+	if os.Symlink(target, link) == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err == nil {
+			return
+		}
+		t.Logf("mklink: %s", out)
+	}
+	t.Skip("this computer makes no folder links")
+}
+
+func TestAMovedProjectsConversationsAreFoundOnceAndTheNewestCopyIsRead(t *testing.T) {
+	config := t.TempDir()
+	env := Env{"CLAUDE_CONFIG_DIR": config, "CODEX_HOME": t.TempDir()}
+	root := filepath.Join(config, "projects")
+	moved := filepath.Join(t.TempDir(), "on-another-drive")
+	mustOK(t, os.MkdirAll(moved, 0o755))
+	mustOK(t, os.MkdirAll(root, 0o755))
+	linkDir(t, filepath.Join(root, "C--work-app"), moved) // the project's folder moved, a link left in its place
+	linkDir(t, filepath.Join(root, "F--app"), moved)      // and a second link to it
+	line := func(text string) string {
+		data, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}, "timestamp": "2026-12-13T08:00:00Z", "cwd": "/work/app"})
+		return string(data) + "\n"
+	}
+	linked := "aaaaaaaa-1111-2222-3333-444444444444"
+	mustOK(t, os.WriteFile(filepath.Join(moved, linked+".jsonl"), []byte(line("In the moved folder")), 0o644))
+	copied := "bbbbbbbb-1111-2222-3333-444444444444"
+	for i, dir := range []string{"C--old-place", "F--new-place"} {
+		file := filepath.Join(root, dir, copied+".jsonl")
+		mustOK(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		mustOK(t, os.WriteFile(file, []byte(line("Before the move")+strings.Repeat(line("After the move"), i)), 0o644))
+		when := time.Now().Add(time.Duration(i-2) * time.Hour)
+		mustOK(t, os.Chtimes(file, when, when))
+	}
+
+	var ids []string
+	for _, c := range ListConversations(env, 60) {
+		ids = append(ids, c.SessionID[:8])
+	}
+	sort.Strings(ids)
+	eq(t, ids, []string{"aaaaaaaa", "bbbbbbbb"}, "each conversation once, the one behind the links too")
+	eq(t, filepath.Base(filepath.Dir(FindConversationFile(copied, env))), "F--new-place", "of two copies, the newest")
+	eq(t, FindConversationFile(linked, env) != "", true, "found through a link")
+
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	b := &Bridge{env: env, Store: s, via: "mcp"}
+	for id, want := range map[string]string{"aaaaaaaa": "In the moved folder", "bbbbbbbb": "After the move"} {
+		r := b.Call("read_session", map[string]any{"session": id})
+		eq(t, r.IsError, false, id)
+		match(t, r.Content[0]["text"].(string), regexp.QuoteMeta(want))
 	}
 }

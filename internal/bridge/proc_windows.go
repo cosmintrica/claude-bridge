@@ -36,6 +36,39 @@ func IsAlive(pid int64) bool {
 	return code == stillActive
 }
 
+// processStarted is when a process started (unix ms), or 0 when that cannot be
+// read: with its id, it tells a process from a later one given the same id.
+func processStarted(pid int64) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
+	if err != nil {
+		return 0
+	}
+	defer syscall.CloseHandle(h)
+	var created, exited, kernel, user syscall.Filetime
+	if syscall.GetProcessTimes(h, &created, &exited, &kernel, &user) != nil {
+		return 0
+	}
+	return created.Nanoseconds() / 1e6
+}
+
+// processes is every running process; false when they cannot be listed.
+func processes() ([]procInfo, bool) {
+	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer syscall.CloseHandle(snap)
+	var out []procInfo
+	e := syscall.ProcessEntry32{Size: uint32(unsafe.Sizeof(syscall.ProcessEntry32{}))}
+	for err = syscall.Process32First(snap, &e); err == nil; err = syscall.Process32Next(snap, &e) {
+		out = append(out, procInfo{Pid: int64(e.ProcessID), Parent: int64(e.ParentProcessID), Name: syscall.UTF16ToString(e.ExeFile[:])})
+	}
+	return out, len(out) > 0
+}
+
 // hideWindow keeps a child process (git) from opening a console window.
 func hideWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}

@@ -291,6 +291,7 @@ func hookWait(store *Store, env Env, me *Session, errOut io.Writer) int {
 	if sessionPid == 0 {
 		sessionPid, _ = strconv.ParseInt(env["CLAUDE_PID"], 10, 64)
 	}
+	sessionStarted := processStarted(sessionPid)
 	end := time.Now().Add(waitFor)
 	beat := time.Now()
 	for time.Now().Before(end) {
@@ -302,6 +303,9 @@ func hookWait(store *Store, env Env, me *Session, errOut io.Writer) int {
 			return 0 // the session is gone
 		}
 		if time.Since(beat) >= beatEvery {
+			if sessionPid != 0 && !sameProcess(sessionPid, sessionStarted) {
+				return 0 // the session is gone, and another program got its id
+			}
 			store.Touch(me.Key, NowMS())
 			beat = time.Now()
 		}

@@ -51,8 +51,10 @@ func liveState(row *Session, env Env) string {
 	return rec.Status
 }
 
+// IsListening: a wait for the session's wake-ups runs. Its waiter still runs,
+// and is still the bridge: another program may have got its id since.
 func IsListening(row *Session) bool {
-	return row != nil && row.WaiterPid != 0 && IsAlive(row.WaiterPid)
+	return row != nil && row.WaiterPid != 0 && IsAlive(row.WaiterPid) && isBridgeProcess(row.WaiterPid)
 }
 
 // reachNote: sessions that started before the bridge was installed have no

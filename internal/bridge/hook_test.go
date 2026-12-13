@@ -235,3 +235,28 @@ func TestStopDoesNothingInHeadlessRunsAndEndsOnceTheSessionIsGone(t *testing.T) 
 	eq(t, gone.code, 0)
 	eq(t, time.Since(t0) < 6*time.Second, true, "notices the session ended")
 }
+
+func TestAProgramThatGotADeadSessionsIDIsNotTakenForIt(t *testing.T) {
+	me := int64(os.Getpid())
+	started := processStarted(me)
+
+	eq(t, IsListening(&Session{WaiterPid: me}), true, "the waiter is the bridge's program")
+	eq(t, IsListening(&Session{WaiterPid: int64(os.Getppid())}), false, "another program got the waiter's id")
+
+	config := t.TempDir()
+	env := Env{"CLAUDE_CONFIG_DIR": config}
+	record := filepath.Join(config, "sessions", strconv.FormatInt(me, 10)+".json")
+	mustOK(t, os.MkdirAll(filepath.Dir(record), 0o755))
+	mustOK(t, os.WriteFile(record, []byte(`{"pid":`+strconv.FormatInt(me, 10)+`,"sessionId":"s-1","hostSessionId":"local_r1"}`), 0o644))
+	eq(t, len(RunningSessionRecords(env)), 1, "its process wrote the record")
+	old := time.UnixMilli(started - 60_000)
+	mustOK(t, os.Chtimes(record, old, old))
+	eq(t, len(RunningSessionRecords(env)), 0, "the record is older than the process with its id: that session crashed")
+
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	putWake(t, s, codexWake{Pid: me, Started: started, At: NowMS()})
+	eq(t, readCodexWake(s, codexThreadID).running(NowMS()), true)
+	putWake(t, s, codexWake{Pid: me, Started: started - 60_000, At: NowMS()})
+	eq(t, readCodexWake(s, codexThreadID).running(NowMS()), false, "the waker is gone, and another program got its id")
+}

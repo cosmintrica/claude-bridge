@@ -6,11 +6,14 @@ package bridge
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -201,6 +204,115 @@ func TestAThreadIsInATurnFromItsPromptOrItsConversationFileUntilTheTurnEnds(t *t
 	markCodexTurn(s, codexThreadID, 0)
 	write(ev(now-900, "task_started"))
 	eq(t, busy(), true, "its Stop hook ran, but the turn goes on")
+}
+
+func TestATurnRunsOnlyWhileTheCodexThatStartedItRuns(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	file := filepath.Join(t.TempDir(), "rollout-2026-12-13T10-00-00-"+codexThreadID+".jsonl")
+	now := NowMS()
+	const minute = 60_000
+	at := func(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano) }
+	ev := func(ms int64, kind string) map[string]any {
+		return map[string]any{"timestamp": at(ms), "type": "event_msg", "payload": map[string]any{"type": kind}}
+	}
+	writeLines(t, file, []any{ev(now-60*minute, "task_started"), ev(now-50*minute, "task_complete"), ev(now-40*minute, "task_started")})
+	running, ended := rolloutTurn(file, now)
+	eq(t, []any{running, ended}, []any{true, now - 50*minute}, "a turn runs, and the one before it ended")
+	busy := func() bool { return codexBusy(s, codexThreadID, file, now) }
+	mark := func(v codexTurn) {
+		data, _ := json.Marshal(v)
+		mustOK(t, s.SetMeta(codexTurnKey(codexThreadID), string(data)))
+	}
+	defer func(old func() bool) { codexRunning = old }(codexRunning)
+	me := int64(os.Getpid())
+	started := processStarted(me)
+
+	mark(codexTurn{At: now - 40*minute - 1000, Pid: me, Started: started})
+	eq(t, busy(), true, "a long turn, and the Codex its hooks saw start it still runs")
+	mark(codexTurn{At: now - 40*minute - 1000, Pid: me, Started: started - minute})
+	eq(t, busy(), false, "a later process got that id: the turn's Codex is gone")
+	mark(codexTurn{At: now - 40*minute - 1000, Pid: 1 << 30, Started: started})
+	eq(t, busy(), false, "Codex was closed in the middle of the turn")
+
+	mark(codexTurn{At: now - 60*minute - 1000, Pid: 1 << 30})
+	eq(t, busy(), true, "the mark is an older turn's: a Codex runs on this computer")
+	codexRunning = func() bool { return false }
+	eq(t, busy(), false, "and none runs")
+
+	mustOK(t, s.SetMeta(codexTurnKey(codexThreadID), strconv.FormatInt(now-1000, 10)))
+	eq(t, readCodexTurn(s, codexThreadID), codexTurn{At: now - 1000}, "an older bridge's mark is the time alone")
+	eq(t, busy(), false)
+	codexRunning = func() bool { return true }
+	eq(t, busy(), true)
+	markCodexTurn(s, codexThreadID, 0)
+	eq(t, readCodexTurn(s, codexThreadID), codexTurn{}, "its Stop hook ran")
+}
+
+func TestTheCodexThatRunsAHookIsFoundAmongItsParents(t *testing.T) {
+	list := []procInfo{
+		{Pid: 40, Parent: 30, Name: "claude-bridge.exe"},
+		{Pid: 30, Parent: 20, Name: "cmd.exe"},
+		{Pid: 20, Parent: 10, Name: "codex.exe"},
+		{Pid: 10, Parent: 1, Name: "ChatGPT.exe"},
+		{Pid: 50, Parent: 50, Name: "loop.exe"},
+	}
+	eq(t, ancestorOf(30, list, isCodexProgram), int64(20), "through a shell")
+	eq(t, ancestorOf(20, list, isCodexProgram), int64(20))
+	eq(t, ancestorOf(10, list, isCodexProgram), int64(0), "the app above it runs no turn")
+	eq(t, ancestorOf(50, list, isCodexProgram), int64(0), "a process that is its own parent")
+	eq(t, ancestorOf(99, list, isCodexProgram), int64(0))
+	for name, want := range map[string]bool{
+		"codex.exe": true, "Codex.EXE": true, `C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__x\app\resources\codex.exe`: true,
+		"/usr/local/bin/codex": true, "codex-x86_64-pc-windows-msvc.exe": true, "codex-aarch64-apple-darwin": true,
+		"codex-windows-sandbox-service.exe": false, "codex-command-runner.exe": false, "ChatGPT.exe": false, "node.exe": false, "": false,
+	} {
+		eq(t, isCodexProgram(name), want, name)
+	}
+
+	list, ok := processes()
+	eq(t, ok, true)
+	parent := int64(0)
+	for _, p := range list {
+		if p.Pid == int64(os.Getpid()) {
+			parent = p.Parent
+		}
+	}
+	eq(t, parent, int64(os.Getppid()), "this process is listed with its parent")
+	me := int64(os.Getpid())
+	started := processStarted(me)
+	eq(t, []any{started != 0, processStarted(me) == started}, []any{true, true}, "a start time reads the same every time")
+	eq(t, []any{sameProcess(me, started), sameProcess(me, started-60_000), sameProcess(me, 0), sameProcess(1<<30, 0)}, []any{true, false, true, false})
+}
+
+func TestATurnWhoseCodexWasClosedLeavesTheThreadIdle(t *testing.T) {
+	h := setupHooks(t)
+	defer h.s.Close()
+	codexHome, file := writeCodexHome(t)
+	main, _ := fakeRepoWithWorktree(t)
+	codex := filepath.Join(t.TempDir(), "codex"+filepath.Ext(os.Args[0]))
+	data, err := os.ReadFile(os.Args[0])
+	mustOK(t, err)
+	mustOK(t, os.WriteFile(codex, data, 0o755))
+	input, _ := json.Marshal(codexInput("UserPromptSubmit", main, map[string]any{"prompt": "go on", "turn_id": "t2"}))
+
+	cmd := exec.Command(codex, "-test.run=^$") // plays Codex: runs the hook, then the turn
+	env := withEnv(h.env, "CODEX_HOME", codexHome)
+	env = withEnv(withEnv(env, "BRIDGE_TEST_MODE", "codex-parent"), "BRIDGE_TEST_HOOK", "codex")
+	cmd.Env = cleanEnv(withEnv(env, "BRIDGE_TEST_BIN", os.Args[0]))
+	cmd.Stdin = bytes.NewReader(input)
+	mustOK(t, cmd.Start())
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	var turn codexTurn
+	for end := time.Now().Add(30 * time.Second); turn.At == 0 && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		turn = readCodexTurn(h.s, codexThreadID)
+	}
+	eq(t, []any{turn.Pid, turn.Started != 0}, []any{int64(cmd.Process.Pid), true}, "the turn's Codex is the program that ran its hook")
+	busy := func() bool { return codexBusy(h.s, codexThreadID, file, NowMS()) }
+	eq(t, busy(), true)
+	mustOK(t, cmd.Process.Kill())
+	cmd.Wait()
+	eq(t, busy(), false, "Codex was closed in the middle of the turn: the thread is idle")
 }
 
 func TestAMessageToACodexThreadWakesItOrSaysWhyNot(t *testing.T) {

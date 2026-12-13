@@ -48,26 +48,61 @@ const (
 func codexTurnKey(key string) string { return "codex_turn:" + key }
 func codexWakeKey(key string) string { return "codex_wake:" + key }
 
-// markCodexTurn notes when a thread's user started a turn; 0 when its hooks say it ended.
+// codexTurn is what a thread's hooks saw of its turn: when its user started it
+// (unix ms; 0 once its Stop hook ran), and the Codex process running it, with
+// that process's start time.
+type codexTurn struct {
+	At      int64 `json:"at"`
+	Pid     int64 `json:"pid,omitempty"`
+	Started int64 `json:"started,omitempty"`
+}
+
+// markCodexTurn notes when a thread's user started a turn, and the Codex
+// process that runs it (the hook's own); at is 0 when its hooks say it ended.
 func markCodexTurn(store *Store, key string, at int64) {
-	store.SetMeta(codexTurnKey(key), strconv.FormatInt(at, 10))
+	t := codexTurn{At: at}
+	if at != 0 {
+		if t.Pid = codexAncestor(); t.Pid != 0 {
+			t.Started = processStarted(t.Pid)
+		}
+	}
+	data, _ := json.Marshal(t)
+	store.SetMeta(codexTurnKey(key), string(data))
+}
+
+// readCodexTurn reads the mark; an older bridge wrote the time alone.
+func readCodexTurn(store *Store, key string) codexTurn {
+	v, _ := store.Meta(codexTurnKey(key))
+	var t codexTurn
+	if json.Unmarshal([]byte(v), &t) != nil {
+		t = codexTurn{}
+		t.At, _ = strconv.ParseInt(v, 10, 64)
+	}
+	return t
 }
 
 // codexBusy: the thread is in a turn, and must not be given one. Its prompt
 // hook says when a turn started; its conversation file says whether a turn
 // runs, also one its hooks did not see (one stopped midway, or hooks that do
-// not run).
+// not run). A turn runs only inside a Codex process: when Codex is closed or
+// stops midway, the turn's end never comes to its file, and the thread is idle.
 func codexBusy(store *Store, key, file string, now int64) bool {
 	running, endedAt := rolloutTurn(file, now)
-	v, _ := store.Meta(codexTurnKey(key))
-	if marked, _ := strconv.ParseInt(v, 10, 64); marked != 0 && now-marked < CodexLiveMS && endedAt < marked {
-		return true // its user started a turn that its file has not ended
+	t := readCodexTurn(store, key)
+	if t.At != 0 && now-t.At < CodexLiveMS && endedAt < t.At {
+		running = true // its user started a turn that its file has not ended
 	}
-	return running
+	if !running {
+		return false
+	}
+	if t.Pid != 0 && t.At > endedAt { // its hooks saw this turn start, in this process
+		return sameProcess(t.Pid, t.Started)
+	}
+	return codexRunning()
 }
 
 // rolloutTurn reads the end of a thread's conversation file: whether a turn
-// runs, and when the last one ended (unix ms) when none runs since.
+// runs, and when the last turn ended (unix ms), also when a later one runs.
 func rolloutTurn(file string, now int64) (running bool, endedAt int64) {
 	if file == "" {
 		return false, 0
@@ -105,7 +140,7 @@ func rolloutTurn(file string, now int64) (running bool, endedAt int64) {
 		}
 		switch ev.Payload.Type {
 		case "task_started":
-			seen, running, endedAt = true, true, 0
+			seen, running = true, true
 		case "task_complete", "turn_aborted":
 			seen, running, endedAt = true, false, 0
 			if t, err := time.Parse(time.RFC3339Nano, ev.Timestamp); err == nil {
@@ -122,10 +157,11 @@ func rolloutTurn(file string, now int64) (running bool, endedAt int64) {
 // codexWake is the process waking a thread, and the thread's own model and
 // effort while its short turn runs, to put back after it.
 type codexWake struct {
-	Pid    int64  `json:"pid"`
-	At     int64  `json:"at"`
-	Model  string `json:"model,omitempty"`
-	Effort string `json:"effort,omitempty"`
+	Pid     int64  `json:"pid"`
+	Started int64  `json:"started,omitempty"` // the process's start time: its id may go to another later
+	At      int64  `json:"at"`
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
 }
 
 func readCodexWake(store *Store, key string) *codexWake {
@@ -138,7 +174,7 @@ func readCodexWake(store *Store, key string) *codexWake {
 }
 
 func (w *codexWake) running(now int64) bool {
-	return w != nil && w.Pid != 0 && now-w.At < codexWakeStaleMS && IsAlive(w.Pid)
+	return w != nil && w.Pid != 0 && now-w.At < codexWakeStaleMS && sameProcess(w.Pid, w.Started)
 }
 
 // codexWakeLock makes one process at a time the waker of a thread.
@@ -166,7 +202,7 @@ func claimCodexWake(store *Store, key string, pid, now int64) (*codexWakeLock, *
 			prev = &w
 		}
 	}
-	l := &codexWakeLock{store: store, key: key, w: codexWake{Pid: pid}}
+	l := &codexWakeLock{store: store, key: key, w: codexWake{Pid: pid, Started: processStarted(pid)}}
 	if !l.swap(old, now) {
 		return nil, nil
 	}

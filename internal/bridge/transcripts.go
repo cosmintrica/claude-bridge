@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -651,6 +652,14 @@ func lastN[T any](list []T, n int) []T {
 	return list
 }
 
+// pageOf is a page of a list, oldest first: at most limit items before its
+// newest skip; more says older ones are left.
+func pageOf[T any](list []T, limit, skip int) (page []T, more bool) {
+	end := max(0, len(list)-skip)
+	start := max(0, end-limit)
+	return list[start:end], start > 0
+}
+
 func failedMark(c *event) string {
 	if c.Result != nil && c.Result.IsError {
 		return "   [failed]"
@@ -675,12 +684,15 @@ func indent(lines []string) []string {
 
 var reBridgeMessaging = regexp.MustCompile(`claude-bridge__(send_message|read_messages|handoff|take_handoff)`)
 
-// views turn the events into items, oldest first, at most limit of the newest;
-// full shows texts whole instead of cut to a line.
-var views = map[string]func(events []*event, limit int, full bool) []string{
-	"overview": func(events []*event, limit int, full bool) []string {
+// views turn the events into a page of items, oldest first: at most limit,
+// before the newest skip; more says older ones are left. Only the page is
+// written out (masking secrets is the costly part), so a page far back costs
+// no more than the newest. full shows texts whole instead of cut to a line.
+var views = map[string]func(events []*event, limit, skip int, full bool) (items []string, more bool){
+	"overview": func(events []*event, limit, skip int, full bool) ([]string, bool) {
+		page, more := pageOf(turns(events), limit, skip)
 		var items []string
-		for _, t := range lastN(turns(events), limit) {
+		for _, t := range page {
 			var lines []string
 			if t.start != nil {
 				lines = append(lines, startLine(t.start, full))
@@ -712,17 +724,18 @@ var views = map[string]func(events []*event, limit int, full bool) []string{
 			}
 			items = append(items, strings.Join(lines, "\n"))
 		}
-		return items
+		return items, more
 	},
-	"commands": func(events []*event, limit int, full bool) []string {
+	"commands": func(events []*event, limit, skip int, full bool) ([]string, bool) {
 		var shell []*event
 		for _, e := range events {
 			if e.Kind == "call" && shellTools[e.Name] {
 				shell = append(shell, e)
 			}
 		}
+		page, more := pageOf(shell, limit, skip)
 		var items []string
-		for _, c := range lastN(shell, limit) {
+		for _, c := range page {
 			out := lastLines(resultText(c), 6, 300)
 			if full {
 				out = lastLines(resultText(c), math.MaxInt32, math.MaxInt32)
@@ -730,17 +743,18 @@ var views = map[string]func(events []*event, limit int, full bool) []string{
 			lines := append([]string{clock(c.At) + " " + describeCall(c, full) + failedMark(c)}, indent(out)...)
 			items = append(items, strings.Join(lines, "\n"))
 		}
-		return items
+		return items, more
 	},
-	"tests": func(events []*event, limit int, full bool) []string {
+	"tests": func(events []*event, limit, skip int, full bool) ([]string, bool) {
 		var runs []*event
 		for _, e := range events {
 			if e.Kind == "call" && shellTools[e.Name] && reTestCommand.MatchString(jsString(e.Input["command"])) {
 				runs = append(runs, e)
 			}
 		}
+		page, more := pageOf(runs, limit, skip)
 		var items []string
-		for _, c := range lastN(runs, limit) {
+		for _, c := range page {
 			var hits []string
 			for _, l := range lastLines(resultText(c), 200, 300) {
 				if reTestLine.MatchString(l) {
@@ -754,24 +768,25 @@ var views = map[string]func(events []*event, limit int, full bool) []string{
 			lines := append([]string{clock(c.At) + " " + describeCall(c, full) + failedMark(c)}, indent(hits)...)
 			items = append(items, strings.Join(lines, "\n"))
 		}
-		return items
+		return items, more
 	},
-	"messages": func(events []*event, limit int, full bool) []string {
+	"messages": func(events []*event, limit, skip int, full bool) ([]string, bool) {
 		var picked []*event
 		for _, e := range events {
 			if e.Kind == "peer" || e.Kind == "wake" || e.Kind == "bridge" || (e.Kind == "call" && (e.Name == "SendMessage" || reBridgeMessaging.MatchString(e.Name))) {
 				picked = append(picked, e)
 			}
 		}
+		page, more := pageOf(picked, limit, skip)
 		var items []string
-		for _, e := range lastN(picked, limit) {
+		for _, e := range page {
 			if e.Kind == "call" {
 				items = append(items, clock(e.At)+" sent: "+describeCall(e, full))
 			} else {
 				items = append(items, startLine(e, full))
 			}
 		}
-		return items
+		return items, more
 	},
 }
 
@@ -961,15 +976,20 @@ func indexRunes(hay, needle []rune) int {
 	return -1
 }
 
-func searchView(events []*event, query string, limit int, full bool) []string {
+// searchView is a page of the events with the query's words, oldest first:
+// at most limit, before the newest skip; more says older ones are left. It
+// looks from the newest back and stops at the end of the page.
+func searchView(events []*event, query string, limit, skip int, full bool) (items []string, more bool) {
 	q := lowerRunes([]rune(query))
-	var hits []string
-	for _, e := range events {
+	ql := strings.ToLower(query)
+	found := 0
+	for k := len(events) - 1; k >= 0; k-- {
+		e := events[k]
 		text := e.Text
 		if e.Kind == "call" {
 			text = describeCall(e, true)
 		}
-		if indexRunes(lowerRunes([]rune(text)), q) < 0 {
+		if !strings.Contains(strings.ToLower(text), ql) {
 			continue
 		}
 		// Secrets are hidden in the whole text first: a window cut around the
@@ -978,6 +998,13 @@ func searchView(events []*event, query string, limit int, full bool) []string {
 		i := indexRunes(lowerRunes(t), q)
 		if i < 0 {
 			continue // the words were part of a hidden secret
+		}
+		if found++; found <= skip {
+			continue
+		}
+		if found > skip+limit {
+			more = true
+			break
 		}
 		label := e.Kind
 		switch e.Kind {
@@ -991,14 +1018,15 @@ func searchView(events []*event, query string, limit int, full bool) []string {
 			label = "User"
 		}
 		if full {
-			hits = append(hits, clock(e.At)+" "+label+": "+clip(text, 0, true))
+			items = append(items, clock(e.At)+" "+label+": "+clip(text, 0, true))
 			continue
 		}
 		from := max(0, i-120)
 		to := min(len(t), i+len(q)+200)
-		hits = append(hits, clock(e.At)+" "+label+": …"+oneLine(string(t[from:to]), 360)+"…")
+		items = append(items, clock(e.At)+" "+label+": …"+oneLine(string(t[from:to]), 360)+"…")
 	}
-	return lastN(hits, limit)
+	slices.Reverse(items)
+	return items, more
 }
 
 // ---- the answer for read_session ----
@@ -1073,7 +1101,7 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	var events []*event
 	var info convInfo
 	var items []string
-	wanted := o.Limit + o.Skip // and one more, to know whether there are older ones
+	older := false // items older than the page are left
 	for {
 		var err error
 		if events, info, err = read(file, size); err != nil {
@@ -1082,8 +1110,8 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 		enough := true
 		switch want {
 		case "search":
-			items = searchView(events, o.Query, wanted+1, o.Full)
-			enough = len(items) > wanted
+			items, older = searchView(events, o.Query, o.Limit, o.Skip, o.Full)
+			enough = older
 		case "images":
 			withImages := 0
 			for _, e := range events {
@@ -1094,8 +1122,8 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 			enough = withImages >= o.Images+o.Skip
 		case "files":
 		default:
-			items = views[want](events, wanted+1, o.Full)
-			enough = len(items) > wanted
+			items, older = views[want](events, o.Limit, o.Skip, o.Full)
+			enough = older
 		}
 		if enough || info.Read >= info.Size || size >= 128*mb {
 			break
@@ -1216,9 +1244,7 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 		}
 		return Digest{Text: strings.Join(head, "\n") + body}, nil
 	}
-	older := len(items) > wanted
-	items = lastN(items, wanted)
-	page := items[:max(0, len(items)-o.Skip)]
+	page := items
 	shown, cut := fit(page, "\n\n", o.MaxChars)
 	body := "Nothing of that kind in the part read."
 	if len(shown) > 0 {
@@ -1308,14 +1334,29 @@ type Conversation struct {
 	Title, Cwd, Branch  string
 }
 
-// ListConversations is the conversations changed in the last `days`, newest first.
+// isFolder: the entry is a folder, or a link to one: a project's folder moved
+// to another drive leaves a link (a junction) in its place.
+func isFolder(dir string, d os.DirEntry) bool {
+	if d.IsDir() {
+		return true
+	}
+	if d.Type()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(dir, d.Name()))
+	return err == nil && st.IsDir()
+}
+
+// ListConversations is the conversations changed in the last `days`, newest
+// first. One conversation can sit in two folders (two links to one folder, or
+// the copy Claude Code makes when a project moves): its newest file stands for it.
 func ListConversations(env Env, days int) []Conversation {
 	root := ProjectsDir(env)
 	since := NowMS() - int64(days)*24*3600_000
 	dirs, _ := os.ReadDir(root)
 	var found []Conversation
 	for _, d := range dirs {
-		if !d.IsDir() {
+		if !isFolder(root, d) {
 			continue
 		}
 		files, err := os.ReadDir(filepath.Join(root, d.Name()))
@@ -1336,7 +1377,15 @@ func ListConversations(env Env, days int) []Conversation {
 	}
 	found = append(found, codexConversations(env, since)...)
 	sort.SliceStable(found, func(i, j int) bool { return found[i].LastAt > found[j].LastAt })
-	return found
+	seen := map[string]bool{}
+	kept := found[:0]
+	for _, c := range found {
+		if !seen[c.SessionID] {
+			seen[c.SessionID] = true
+			kept = append(kept, c)
+		}
+	}
+	return kept
 }
 
 func WithInfo(c Conversation) Conversation {
@@ -1349,16 +1398,22 @@ func WithInfo(c Conversation) Conversation {
 	return c
 }
 
+// FindConversationFile is a conversation's file; of two copies, the newest.
 func FindConversationFile(sessionID string, env Env) string {
-	dirs, _ := os.ReadDir(ProjectsDir(env))
+	root := ProjectsDir(env)
+	dirs, _ := os.ReadDir(root)
+	best, bestAt := "", int64(0)
 	for _, d := range dirs {
-		if !d.IsDir() {
+		if !isFolder(root, d) {
 			continue
 		}
-		file := filepath.Join(ProjectsDir(env), d.Name(), sessionID+".jsonl")
-		if _, err := os.Stat(file); err == nil {
-			return file
+		file := filepath.Join(root, d.Name(), sessionID+".jsonl")
+		if st, err := os.Stat(file); err == nil && (best == "" || st.ModTime().UnixMilli() > bestAt) {
+			best, bestAt = file, st.ModTime().UnixMilli()
 		}
+	}
+	if best != "" {
+		return best
 	}
 	return findCodexRollout(env, sessionID)
 }

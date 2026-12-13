@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -25,6 +26,9 @@ func TestMain(m *testing.M) {
 		}
 		return errors.New("the tests start no wake process")
 	}
+	// Whether Codex runs on this computer changes no test: a Codex counts as
+	// running unless a test says otherwise.
+	codexRunning = func() bool { return true }
 	if os.Getenv("BRIDGE_TEST_WRITER") != "" {
 		os.Exit(runWriter())
 	}
@@ -36,6 +40,13 @@ func TestMain(m *testing.M) {
 	case "hook":
 		os.Exit(RunHook(os.Getenv("BRIDGE_TEST_HOOK"), OSEnv(), os.Stdin, os.Stdout, os.Stderr))
 	case "sleep":
+		time.Sleep(20 * time.Second)
+		os.Exit(0)
+	case "codex-parent": // plays Codex: runs a hook, then stays, as the process running the turn
+		child := exec.Command(os.Getenv("BRIDGE_TEST_BIN"), "-test.run=^$")
+		child.Env = append(os.Environ(), "BRIDGE_TEST_MODE=hook")
+		child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
+		child.Run()
 		time.Sleep(20 * time.Second)
 		os.Exit(0)
 	}

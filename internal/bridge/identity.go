@@ -69,9 +69,16 @@ func RunningSessionRecords(env Env) []SessionRecord {
 	var out []SessionRecord
 	for _, n := range names {
 		pid, _ := strconv.ParseInt(strings.TrimSuffix(n, ".json"), 10, 64)
-		if rec := ReadSessionRecord(pid, env); rec != nil && IsAlive(rec.Pid) {
-			out = append(out, *rec)
+		rec := ReadSessionRecord(pid, env)
+		if rec == nil || !IsAlive(rec.Pid) {
+			continue
 		}
+		// A session that ended without removing its record (a crash) leaves
+		// its id to a later program, which started after the record was written.
+		if info, err := os.Stat(filepath.Join(ClaudeConfigDir(env), "sessions", n)); err == nil && !startedBy(rec.Pid, info.ModTime().UnixMilli()) {
+			continue
+		}
+		out = append(out, *rec)
 	}
 	return out
 }

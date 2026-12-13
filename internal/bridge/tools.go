@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const Version = "0.6.2"
+const Version = "0.6.3"
 
 var Instructions = strings.Join([]string{
 	"claude-bridge links the Claude Code sessions on this computer, across every Claude account (each Desktop window and the terminal).",
