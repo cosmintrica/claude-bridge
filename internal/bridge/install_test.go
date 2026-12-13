@@ -219,3 +219,25 @@ func TestSetupInstallsOverTheNodeVersionAndRemovesCleanly(t *testing.T) {
 	g, _ = readOrdered(filepath.Join(config, ".claude.json"))
 	eq(t, CompactJSON(path(t, g, "mcpServers")), `{"other":{"type":"stdio","command":"x"}}`)
 }
+
+func TestFilesSavedWithAByteOrderMarkAreReadAndKeepIt(t *testing.T) {
+	home := filepath.Join(t.TempDir(), ".claude-bridge")
+	config, codex := t.TempDir(), t.TempDir()
+	env := Env{"CLAUDE_BRIDGE_HOME": home, "CLAUDE_CONFIG_DIR": config, "CLAUDE_BRIDGE_NO_CLI": "1", "CODEX_HOME": codex}
+	bom := "\ufeff"
+	mustOK(t, os.WriteFile(filepath.Join(config, "settings.json"), []byte(bom+"{\r\n  \"model\": \"opus\"\r\n}\r\n"), 0o644))
+	// Setup's own entry, saved again by an editor that adds the mark.
+	entry := bom + strings.Join(codexEntryLines(InstallPaths(home)), "\n") + "\n"
+	mustOK(t, os.WriteFile(filepath.Join(codex, "config.toml"), []byte(entry), 0o644))
+
+	var out strings.Builder
+	eq(t, Setup([]string{"--apply"}, env, &out), 0, out.String())
+	notMatch(t, out.String(), `did not write|by hand`)
+	settings, _ := os.ReadFile(filepath.Join(config, "settings.json"))
+	eq(t, strings.HasPrefix(string(settings), bom+"{\r\n"), true, "the mark and the line endings stay")
+	got, err := readOrdered(filepath.Join(config, "settings.json"))
+	mustOK(t, err)
+	eq(t, path(t, got, "model"), "opus")
+	toml, _ := os.ReadFile(filepath.Join(codex, "config.toml"))
+	eq(t, string(toml), entry, "its own table is found under the mark: nothing to change, no second table")
+}

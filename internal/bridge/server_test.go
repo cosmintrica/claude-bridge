@@ -303,3 +303,19 @@ func TestReadingAnotherSessionOverMCPByTitleOrIDWithImages(t *testing.T) {
 	none := a.request("tools/call", map[string]any{"name": "read_session", "arguments": map[string]any{"session": "no such thing"}})
 	eq(t, none["result"].(map[string]any)["isError"], true)
 }
+
+func TestTheArgumentNamesAgentsGuessWorkLikeTheToolsOwn(t *testing.T) {
+	home := t.TempDir()
+	writeConversation(t, filepath.Join(home, "claude-config"))
+	a := startServer(t, sessionEnv(home, 1, "Alpha session", "alpha@example.test"), t.TempDir())
+	defer a.close()
+	a.request("ping", nil)
+	match(t, a.tool("claim", map[string]any{"paths": []string{"src/app.js"}, "reason": "the form", "ttl_minutes": 30}), `^Claimed: [^\n]*src/app\.js`)
+	match(t, a.tool("list_claims", nil), `src/app\.js[^\n]*the form`)
+	match(t, a.tool("release", map[string]any{"paths": []string{"src/app.js"}}), `src/app\.js`)
+	match(t, a.tool("write_note", map[string]any{"name": "plan", "content": "first"}), `\(v1`)
+	match(t, a.tool("write_note", map[string]any{"name": "plan", "content": "second", "append": true}), `\(v2`)
+	match(t, a.tool("read_note", map[string]any{"name": "plan"}), `first[\s\S]*second`)
+	match(t, a.tool("send_message", map[string]any{"to": "all", "message": "hello everyone"}), `\(message #1\)\.`)
+	match(t, a.tool("read_session", map[string]any{"name": "c0ffee11"}), `User: Fix the forum tests`)
+}

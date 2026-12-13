@@ -90,13 +90,13 @@ func hookCodex(store *Store, env Env, input jobj, out io.Writer) int {
 			hookPrompt(store, env, me, out)
 		}
 	case "Stop":
+		if getStr(input, "agent_id") != "" {
+			return 0 // a sub-agent's task ended, not its thread's turn: the thread's messages wait for the thread
+		}
 		if me := codexJoin(store, env, input, now); me != nil {
 			if msgs, err := store.TakeWake(me.Key, now); err == nil && len(msgs) > 0 {
 				sayJSON(out, map[string]any{"decision": "block", "reason": wakeText(env, me, msgs)})
 				return 0 // the turn goes on
-			}
-			if getStr(input, "agent_id") != "" {
-				return 0 // a sub-agent's task ended, not its thread's turn
 			}
 			markCodexTurn(store, me.Key, 0)
 			// Messages that came too soon after the last wake-up wake the thread once the gap is over.

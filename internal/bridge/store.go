@@ -30,6 +30,7 @@ const (
 	MaxMessage            = 20_000     // characters
 	MaxNote               = 200_000    // characters
 	KeepDays        int64 = 30         // old messages, closed sessions and finished handoffs go after this
+	StaleClaimDays  int64 = 2          // claims of a session not seen for this long go
 	SchemaVersion         = 3
 )
 
@@ -127,6 +128,7 @@ CREATE TABLE IF NOT EXISTS receipts (
   woke_at INTEGER,
   PRIMARY KEY (message_id, session_key)
 );
+CREATE INDEX IF NOT EXISTS receipts_by_session ON receipts(session_key, read_at);
 CREATE TABLE IF NOT EXISTS notes (
   name TEXT PRIMARY KEY COLLATE NOCASE,
   body TEXT NOT NULL,
@@ -860,6 +862,14 @@ func (s *Store) TakeWake(key string, now int64) ([]Message, error) {
 	if err != nil || len(look) == 0 {
 		return nil, err // a cheap look first, without the write lock
 	}
+	// Too soon after the last wake-up, or the hour's wake-ups used: the
+	// waiting hooks look again in a moment, without taking the write lock.
+	if me, err := s.Session(key); err != nil || me == nil || (me.LastWakeAt != 0 && now-me.LastWakeAt < WakeGapMS) {
+		return nil, err
+	}
+	if n, err := s.WakesSince(key, now-3600_000); err != nil || n >= MaxWakesPerHour {
+		return nil, err
+	}
 	var rows []Message
 	err = s.tx(func() error {
 		me, err := s.Session(key)
@@ -893,6 +903,18 @@ func (s *Store) TakeWake(key string, now int64) ([]Message, error) {
 		return nil, err
 	}
 	return rows, nil
+}
+
+// Unwake puts messages back to wait for a wake-up: the turn that was to read them never started.
+func (s *Store) Unwake(key string, ids []int64) error {
+	return s.tx(func() error {
+		for _, id := range ids {
+			if _, err := s.exec("UPDATE receipts SET woke_at = NULL WHERE message_id = ? AND session_key = ? AND read_at IS NULL", id, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // WakesSince is how many times messages woke the session since then.
@@ -1210,7 +1232,8 @@ func (s *Store) TakeHandoff(id int64, taker *Session, now int64) (TakeResult, er
 		}
 		var moved, fresh []Resource
 		for _, item := range items {
-			r, err := s.exec("UPDATE claims SET owner_key = ?, created_at = ? WHERE resource = ? AND owner_key = ?", taker.Key, now, item.Resource, h.FromKey)
+			// An expired claim is not moved: it is claimed afresh below, or reported as held.
+			r, err := s.exec("UPDATE claims SET owner_key = ?, created_at = ? WHERE resource = ? AND owner_key = ? AND (expires_at IS NULL OR expires_at > ?)", taker.Key, now, item.Resource, h.FromKey, now)
 			if err != nil {
 				return err
 			}
@@ -1279,6 +1302,11 @@ func (s *Store) Tidy(now int64) (bool, error) {
 	}
 	old := now - KeepDays*24*3600_000
 	err = s.tx(func() error {
+		// A session that ended without closing (a crash, a killed window) kept
+		// its claims; they no longer count, and would come back with it.
+		if _, err := s.exec("DELETE FROM claims WHERE owner_key IN (SELECT key FROM sessions WHERE last_seen < ?)", now-StaleClaimDays*24*3600_000); err != nil {
+			return err
+		}
 		for _, q := range []string{
 			"DELETE FROM receipts WHERE message_id IN (SELECT id FROM messages WHERE created_at < ?)",
 			"DELETE FROM messages WHERE created_at < ?",

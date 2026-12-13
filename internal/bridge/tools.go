@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const Version = "0.6.1"
+const Version = "0.6.2"
 
 var Instructions = strings.Join([]string{
 	"claude-bridge links the Claude Code sessions on this computer, across every Claude account (each Desktop window and the terminal).",
@@ -155,7 +155,7 @@ var Tools = []Tool{
 			"limit":     intProp(1, 50, "How many items, default 12."),
 			"images":    intProp(1, 4, "For what=\"images\": how many, default 2."),
 			"skip":      intProp(0, 0, "Skip this many of the newest items, to page back."),
-			"full":      boolProp("Show texts whole instead of cut to a line: what the user asked, the answers, messages, whole scripts for commands. limit and skip pick the items."),
+			"full":      boolProp("Show texts whole instead of cut to a line: what the user asked, the answers, messages, whole scripts and outputs for commands. limit and skip pick the items."),
 			"max_chars": intProp(1000, maxCharsTop, "The most characters in the answer, default 15000."),
 		}, "session")},
 }
@@ -187,6 +187,22 @@ func toNumber(v any) float64 {
 		return f
 	}
 	return math.NaN()
+}
+
+// boolArg is true for true, a number other than 0, or "true", "1" or "yes".
+func boolArg(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case float64:
+		return x != 0 && !math.IsNaN(x)
+	case string:
+		switch strings.ToLower(jsTrim(x)) {
+		case "true", "1", "yes":
+			return true
+		}
+	}
+	return false
 }
 
 func clamp(v any, min, max, dflt int) int {
@@ -351,7 +367,10 @@ func (b *Bridge) conversationFor(ref string) (convRef, error) {
 		}
 	}
 	plain := strings.ToLower(reTrailingID.ReplaceAllString(q, ""))
-	records := RunningSessionRecords(b.env)
+	var records []SessionRecord
+	if plain != "" { // a bare [id] names no running session by its name
+		records = RunningSessionRecords(b.env)
+	}
 	var rec *SessionRecord
 	for i := range records {
 		if strings.ToLower(records[i].Name) == plain {
@@ -384,7 +403,7 @@ func (b *Bridge) conversationFor(ref string) (convRef, error) {
 			hits = append(hits, c)
 		}
 	}
-	if len(hits) == 0 {
+	if len(hits) == 0 && plain != "" {
 		var titled []Conversation
 		for i, c := range convs {
 			if i == 300 {
@@ -803,10 +822,11 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			if math.IsNaN(skip) || skip < 0 {
 				skip = 0
 			}
+			skip = math.Min(skip, 1e6)
 			return SessionDigest(target.file, DigestOptions{
 				What: what, Query: query, Account: target.account,
 				Limit: clamp(a["limit"], 1, 50, 12), Images: clamp(a["images"], 1, 4, 2), Skip: int(math.Floor(skip)),
-				Full: a["full"] == true, MaxChars: clamp(a["max_chars"], 1000, maxCharsTop, maxText),
+				Full: boolArg(a["full"]), MaxChars: clamp(a["max_chars"], 1000, maxCharsTop, maxText),
 			})
 		}
 	}
@@ -917,6 +937,29 @@ func textResult(text string, isError bool) ToolResult {
 }
 
 // Call runs a tool: its answer is text, and for read_session also screenshots.
+// argAliases are the names agents guess for a tool's arguments when they call
+// it before they have seen its schema; most of the bridge's failed calls in
+// real use were only such a name. Each is read as the name the tool uses.
+var argAliases = map[string]map[string]string{
+	"claim":        {"paths": "files", "reason": "note", "ttl_minutes": "minutes"},
+	"release":      {"paths": "files"},
+	"send_message": {"message": "text"},
+	"write_note":   {"content": "text"},
+	"read_session": {"name": "session"},
+}
+
+func withAliases(name string, a map[string]any) map[string]any {
+	for from, to := range argAliases[name] {
+		if v, ok := a[from]; ok && a[to] == nil {
+			a[to] = v
+		}
+	}
+	if name == "write_note" && a["mode"] == nil && boolArg(a["append"]) {
+		a["mode"] = "append"
+	}
+	return a
+}
+
 func (b *Bridge) Call(name string, a map[string]any) ToolResult {
 	h := b.handler(name)
 	if h == nil {
@@ -925,6 +968,7 @@ func (b *Bridge) Call(name string, a map[string]any) ToolResult {
 	if a == nil {
 		a = map[string]any{}
 	}
+	a = withAliases(name, a)
 	out, err := h(a)
 	if err != nil {
 		text := err.Error()

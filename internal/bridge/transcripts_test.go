@@ -248,3 +248,124 @@ func TestFilesItsCommandsChangedAreFoundByTheFilesTimes(t *testing.T) {
 		`\n\nChanged by commands \(1; named in a command and last changed while it ran\):\n\S*\s?\d\d:\d\d `+regexp.QuoteMeta(written)+`\n\nRead \(0\):$`)
 	notMatch(t, text, `notes\.md|later\.py`)
 }
+
+func TestMaskingCatchesMoreKindsOfSecretsAndStillLeavesOrdinaryText(t *testing.T) {
+	keyName := "RSA " + "PRIVATE KEY"
+	basic := "dXNl" + "cjpw" + "YXNz"
+	for _, c := range []struct{ in, want string }{
+		{"key " + "sk" + "_live_" + abc, "key [key hidden]"},
+		{"sk" + "_" + abc + "0123456789", "[key hidden]"},
+		{"whsec" + "_" + abc, "[token hidden]"},
+		{"postgres://app:" + fakePassword + "@db.local/x", "postgres://app:[hidden]@db.local/x"},
+		{"Authorization: Basic " + basic, "Authorization: Basic [hidden]"},
+		{"curl -s -u admin:" + fakePassword + " https://x.test", "curl -s -u admin:[hidden] https://x.test"},
+		{"mysql --" + passwordWord + " " + fakePassword + " db", "mysql --" + passwordWord + " [hidden] db"},
+		{"STRIPE_SECRET" + "_KEY=" + abc, "STRIPE_SECRET_KEY=[hidden]"},
+		{`{\"` + passwordWord + `\":\"` + fakePassword + `\"}`, `{\"` + passwordWord + `\":\"[hidden]\"}`},
+		{"-----BEGIN " + keyName + "-----\nMIIEabc\ndef", "[private key hidden]"},
+	} {
+		eq(t, Mask(c.in), c.want, c.in)
+	}
+	for _, plain := range []string{"Basic understanding of tokens: 3", "token_count: 12", "https://example.com/path@v2",
+		"git push -u origin main", "the " + passwordWord + " field is empty", "sk_live is a prefix"} {
+		eq(t, Mask(plain), plain)
+	}
+}
+
+func writeLinesFile(t *testing.T, lines []any) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "projects", "-work-pages")
+	mustOK(t, os.MkdirAll(dir, 0o755))
+	var out []string
+	for _, l := range lines {
+		out = append(out, jsonLine(t, l))
+	}
+	file := filepath.Join(dir, testSessionID+".jsonl")
+	mustOK(t, os.WriteFile(file, []byte(strings.Join(out, "\n")+"\n"), 0o644))
+	return file
+}
+
+func TestASearchNeverShowsASecretThatItsWindowCutsFromItsName(t *testing.T) {
+	at := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	type m = map[string]any
+	// The window starts 120 characters before the words found: here, right where the value starts.
+	text := "config " + passwordWord + "=" + fakePassword + " " + strings.Repeat("x", 105) + " NEEDLE here"
+	file := writeLinesFile(t, []any{
+		m{"type": "user", "message": m{"role": "user", "content": "Check the config"}, "timestamp": at},
+		m{"type": "assistant", "message": m{"content": []any{m{"type": "text", "text": text}}}, "timestamp": at},
+	})
+	found := digest(t, file, DigestOptions{Query: "needle", Limit: 5}).Text
+	match(t, found, `NEEDLE here`)
+	notMatch(t, found, fakePassword)
+	notMatch(t, digest(t, file, DigestOptions{Query: fakePassword[:7], Limit: 5}).Text, fakePassword)
+}
+
+func TestTextClaudeCodeAddsIsNotTheUsersAndSubAgentsAndPeersKeepTheirNames(t *testing.T) {
+	at := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	type m = map[string]any
+	file := writeLinesFile(t, []any{
+		m{"type": "user", "message": m{"role": "user", "content": "Real question"}, "timestamp": at},
+		m{"type": "user", "isMeta": true, "message": m{"role": "user", "content": []any{m{"type": "text", "text": "[Image: original 2580x1140, displayed at 2576x1138.]"}}}, "timestamp": at},
+		m{"type": "user", "isMeta": true, "message": m{"role": "user", "content": "<local-command-caveat>Caveat: not the user</local-command-caveat>"}, "timestamp": at},
+		m{"type": "assistant", "message": m{"content": []any{m{"type": "text", "text": "First answer"}}}, "timestamp": at},
+		m{"type": "user", "isMeta": true, "message": m{"role": "user", "content": "Another Claude session sent a message:\n<cross-session-message from=\"local_abc\" name=\"Peer work\">\nHello there\n</cross-session-message>"}, "timestamp": at},
+		m{"type": "user", "isMeta": true, "message": m{"role": "user", "content": "Another Claude session sent a message:\n<agent-message from=\"a123\">\n[Subagent hand-back] Words about authority. The report follows:\n  Found 3 bugs.\n</agent-message>"}, "timestamp": at},
+		m{"type": "user", "isCompactSummary": true, "isVisibleInTranscriptOnly": true, "message": m{"role": "user", "content": "This session is being continued from a previous conversation. SUMMARYTEXT"}, "timestamp": at},
+		m{"type": "assistant", "message": m{"content": []any{m{"type": "text", "text": "Done."}}}, "timestamp": at},
+		m{"type": "attachment", "attachment": m{"type": "queued_command", "prompt": "<agent-message from=\"a9\">\n[Subagent hand-back] Words. The report follows:\n  Queued report.\n</agent-message>"}, "timestamp": at},
+		m{"type": "user", "message": m{"role": "user", "content": "<task-notification>\n<task-id>abc123</task-id>\n<tool-use-id>toolu_9</tool-use-id>\n<output-file>C:/x/y.output</output-file>\n<status>completed</status>\n<summary>Agent \"Review\" finished</summary>\n<result>All good.</result>\n</task-notification>"}, "timestamp": at},
+	})
+	view := digest(t, file, DigestOptions{}).Text
+	match(t, view, `Notice: A sub-agent reported back: Queued report\.`)
+	match(t, view, `Notice: Agent "Review" finished: All good\.`)
+	notMatch(t, view, `toolu_9|y\.output|abc123`)
+	match(t, view, `User: Real question\n[^\n]*Claude: First answer`)
+	match(t, view, `Message from session "Peer work": Hello there`)
+	match(t, view, `Notice: A sub-agent reported back: Found 3 bugs\.`)
+	match(t, view, `Notice: The conversation was compacted here`)
+	notMatch(t, view, `Image: original|Caveat|SUMMARYTEXT|authority`)
+	match(t, digest(t, file, DigestOptions{What: "messages"}).Text, `Message from session "Peer work": Hello there`)
+}
+
+func TestFullShowsACommandsWholeOutput(t *testing.T) {
+	at := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	type m = map[string]any
+	var out []string
+	for i := 1; i <= 20; i++ {
+		out = append(out, fmt.Sprintf("line %d", i))
+	}
+	file := writeLinesFile(t, []any{
+		m{"type": "user", "message": m{"role": "user", "content": "Build it"}, "timestamp": at},
+		m{"type": "assistant", "message": m{"content": []any{m{"type": "tool_use", "id": "b1", "name": "Bash", "input": m{"command": "make"}}}}, "timestamp": at},
+		m{"type": "user", "message": m{"content": []any{m{"type": "tool_result", "tool_use_id": "b1", "content": strings.Join(out, "\n")}}}, "timestamp": at},
+	})
+	short := digest(t, file, DigestOptions{What: "commands"}).Text
+	match(t, short, `line 20`)
+	notMatch(t, short, `line 1\n`)
+	match(t, digest(t, file, DigestOptions{What: "commands", Full: true}).Text, `\$ make\n\s+line 1\n[\s\S]*line 20`)
+}
+
+func TestABareIDNeverPicksARunningSessionAndAHugeSkipIsSafe(t *testing.T) {
+	config := t.TempDir()
+	writeConversation(t, config)
+	mustOK(t, os.MkdirAll(filepath.Join(config, "sessions"), 0o755))
+	pid := os.Getpid()
+	data, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": testSessionID, "name": "Running work", "cwd": "/work/forum"})
+	mustOK(t, os.WriteFile(filepath.Join(config, "sessions", fmt.Sprintf("%d.json", pid)), data, 0o644))
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	b := &Bridge{env: Env{"CLAUDE_CONFIG_DIR": config}, Store: s, via: "mcp"}
+	if ref, err := b.conversationFor("Running work"); err != nil || !strings.HasSuffix(ref.file, testSessionID+".jsonl") {
+		t.Fatalf("the running session by its name: %v %v", ref, err)
+	}
+	if ref, err := b.conversationFor("[deadbeef]"); err == nil {
+		t.Fatalf("a bare unknown [id] found %s", ref.file)
+	}
+	for _, skip := range []any{1e30, float64(1 << 62), "9223372036854775807"} {
+		r := b.Call("read_session", map[string]any{"session": "Running work", "skip": skip})
+		match(t, r.Content[0]["text"].(string), `Nothing of that kind in the part read`)
+	}
+	for v, want := range map[any]bool{true: true, "true": true, "1": true, 1.0: true, false: false, "false": false, "": false, nil: false} {
+		eq(t, boolArg(v), want, fmt.Sprint(v))
+	}
+}

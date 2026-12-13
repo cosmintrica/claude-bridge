@@ -551,3 +551,39 @@ func TestEightProcessesWritingAtOnceLoseNothingAndOneWinsAClaimRace(t *testing.T
 	eq(t, log.Version, int64(writers*each), "every append counted")
 	eq(t, len(strings.Split(log.Body, "\n")), writers*each, "every appended line kept")
 }
+
+func TestAnExpiredClaimIsNotHandedOverAsHeldAndClaimsOfADeadSessionGo(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	t0 := NowMS()
+	a := join(t, s, "local_a", "Alpha", "alpha@", t0)
+	b := join(t, s, "local_b", "Beta", "beta@", t0)
+	main, _ := fakeRepoWithWorktree(t)
+	short := mustRes(t)(PathResource("src/short.js", main))
+	long := mustRes(t)(PathResource("src/long.js", main))
+	_, err := s.Claim(a, []Resource{short}, "", 1, t0)
+	mustOK(t, err)
+	_, err = s.Claim(a, []Resource{long}, "", 0, t0)
+	mustOK(t, err)
+	id, err := s.CreateHandoff(HandoffInput{From: a, Title: "Work", Body: "Next: x"}, t0)
+	mustOK(t, err)
+	later := t0 + 2*60_000 // the one-minute claim has run out
+	r, err := s.TakeHandoff(id, b, later)
+	mustOK(t, err)
+	eq(t, resourceLabels(r.Moved), []string{long.Label})
+	eq(t, resourceLabels(r.Claimed), []string{short.Label}, "claimed afresh, with no end")
+	mine, _ := s.ClaimsOf(b.Key, later+120_000)
+	eq(t, claimLabels(mine), []string{long.Label, short.Label})
+
+	day := int64(24 * 3600_000)
+	c := join(t, s, "local_c", "Gamma", "gamma@", t0-3*day) // crashed three days ago, still holding a file
+	_, err = s.Claim(c, []Resource{mustRes(t)(PathResource("src/old.js", main))}, "", 0, t0-3*day)
+	mustOK(t, err)
+	done, err := s.Tidy(t0)
+	mustOK(t, err)
+	eq(t, done, true)
+	theirs, _ := s.QueryStrings("SELECT resource FROM claims WHERE owner_key = 'local_c'")
+	eq(t, len(theirs), 0, "a session not seen for days keeps no claims")
+	still, _ := s.QueryStrings("SELECT resource FROM claims WHERE owner_key = 'local_b'")
+	eq(t, len(still), 2)
+}

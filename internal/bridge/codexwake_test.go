@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -24,6 +25,7 @@ type fakeCodex struct {
 	runs     []fakeRun
 	restored []codexSettings
 	onRun    func()
+	runErr   error
 }
 
 func (f *fakeCodex) Look(string) (codexSettings, []codexModel, error) { return f.own, f.models, nil }
@@ -32,7 +34,7 @@ func (f *fakeCodex) Run(thread, cwd, model, effort, prompt string) error {
 	if f.onRun != nil {
 		f.onRun()
 	}
-	return nil
+	return f.runErr
 }
 func (f *fakeCodex) Restore(thread string, own codexSettings) error {
 	f.restored = append(f.restored, own)
@@ -180,6 +182,8 @@ func TestAThreadIsInATurnFromItsPromptOrItsConversationFileUntilTheTurnEnds(t *t
 	write(ev(now-9000, "task_started"), ev(now-4000, "turn_aborted"))
 	eq(t, turn(), []any{false, now - 4000})
 	write(m{"timestamp": at(now - 1000), "type": "response_item", "payload": m{"type": "message"}})
+	eq(t, turn(), []any{false, int64(0)}, "read whole and no turn in it: a thread before its first turn")
+	write(ev(now-9000, "task_started"), m{"timestamp": at(now - 1000), "type": "response_item", "payload": m{"type": "message", "text": strings.Repeat("y", 1100<<10)}})
 	eq(t, turn(), []any{true, int64(0)}, "a turn longer than the end read, still writing")
 	old := time.UnixMilli(now - codexTurnMaxMS - 60_000)
 	mustOK(t, os.Chtimes(file, old, old))
@@ -309,4 +313,61 @@ func TestCodexsAppServerAnswerIsFoundPastNotificationsAndItsOwnRequests(t *testi
 	eq(t, res, threadSettings{"big-9", "ultra"})
 	mustFail(t, c.call("model/list", nil, nil), `^Codex: not now$`)
 	clientOut.Close()
+}
+
+func TestAWakeTurnThatNeverStartedKeepsItsMessagesAndTheThreadsDefaultEffortComesBack(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	codexHome, file := writeCodexHome(t)
+	env := Env{"CODEX_HOME": codexHome}
+	a := join(t, s, "local_a1", "Alpha", "alpha@", 0)
+	thread := joinCodexThread(t, s)
+	_, err := s.Send(a, thread, "Which test fails?", true, 0, NowMS())
+	mustOK(t, err)
+	models := append([]codexModel(nil), testModels...)
+	models[0].Default = "high"
+	f := &fakeCodex{own: codexSettings{"big-9", ""}, models: models, runErr: errs("codex refused")}
+	eq(t, wakeCodexThread(env, s, codexThreadID, f), 1)
+	eq(t, len(f.runs), 1)
+	eq(t, f.restored, []codexSettings{{"big-9", "high"}}, "a thread on its model's default gets that back, not the wake's low")
+	eq(t, s.HasWake(codexThreadID), true, "its turn never started: the message waits for the next wake-up")
+
+	_, err = s.exec("UPDATE sessions SET last_wake_at = 0")
+	mustOK(t, err)
+	f.onRun = func() { // this time the turn starts, then Codex fails
+		out, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0o644)
+		mustOK(t, err)
+		out.WriteString(`{"type":"event_msg","payload":{"type":"task_started"}}` + "\n")
+		out.Close()
+	}
+	eq(t, wakeCodexThread(env, s, codexThreadID, f), 1)
+	eq(t, s.HasWake(codexThreadID), false, "a turn that started read the message")
+}
+
+func TestCodexsModelListGivesEachModelsDefaultEffort(t *testing.T) {
+	models, err := parseCodexModels(json.RawMessage(`{"data":[
+		{"id":"m1","model":"m1","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"},
+		{"id":"m2","model":"m2","supportedReasoningEfforts":["low"],"defaultReasoningEffort":{"reasoningEffort":"medium"}},
+		{"id":"m3","model":"m3"}]}`))
+	mustOK(t, err)
+	eq(t, []string{models[0].Default, models[1].Default, models[2].Default}, []string{"high", "medium", ""})
+	eq(t, defaultEffort(models, "m2"), "medium")
+	eq(t, defaultEffort(models, "other"), "")
+}
+
+func TestASubAgentsEndLeavesItsThreadsMessagesForTheThread(t *testing.T) {
+	h := setupHooks(t)
+	defer h.s.Close()
+	codexHome, _ := writeCodexHome(t)
+	env := withEnv(h.env, "CODEX_HOME", codexHome)
+	main, _ := fakeRepoWithWorktree(t)
+	type m = map[string]any
+	hook(t, "codex", codexInput("UserPromptSubmit", main, m{"prompt": "go on", "turn_id": "t1"}), env).wait(t)
+	row, _ := h.s.Session(codexThreadID)
+	_, err := h.s.Send(h.a, row, "Still there?", true, 0, NowMS())
+	mustOK(t, err)
+	r := hook(t, "codex", codexInput("Stop", main, m{"stop_hook_active": false, "turn_id": "t1", "agent_id": "helper"}), env).wait(t)
+	eq(t, []any{r.code, r.stdout, h.s.HasWake(codexThreadID)}, []any{0, "", true}, "a sub-agent's end leaves the thread's messages")
+	r = hook(t, "codex", codexInput("Stop", main, m{"stop_hook_active": false, "turn_id": "t1"}), env).wait(t)
+	match(t, r.stdout, `"decision":"block"[\s\S]*Still there\?`)
 }

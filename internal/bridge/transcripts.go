@@ -49,14 +49,22 @@ type secretRule struct {
 
 var secrets = []secretRule{
 	{regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`), "[private key hidden]"},
+	{regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s]*`), "[private key hidden]"}, // its end cut off
 	{regexp.MustCompile(`\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}`), "[key hidden]"},
 	{regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})`), "[token hidden]"},
 	{regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{10,}`), "[token hidden]"},
 	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), "[key hidden]"},
 	{regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`), "[key hidden]"},
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`), "[token hidden]"},
+	{regexp.MustCompile(`\b(?:sk|rk)_(?:(?:live|test)_[A-Za-z0-9]{10,}|[A-Za-z0-9]{32,})`), "[key hidden]"},
+	{regexp.MustCompile(`\b(?:whsec_[A-Za-z0-9+/=]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ya29\.[0-9A-Za-z_-]{20,}|re_[A-Za-z0-9]{8}_[A-Za-z0-9]{16,}|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{16,})`), "[token hidden]"},
+	{regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]{1,20}://[^\s/:@'"]{1,200}:)[^\s@/'"]{3,200}@`), "${1}[hidden]@"},
 	{regexp.MustCompile(`(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{16,}=*`), "${1}[hidden]"},
-	{regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)["']?\s*[:=]\s*["']?)[^\s"'\x60,;]{6,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/]{8,}={0,2}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(\bcurl\b[^\n]*?\s(?:-u|--user)\s+["']?[^\s:'"]+:)[^\s'"]{3,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(--(?:password|passwd|token|secret|api[_-]?key)\s+["']?)[^\s"'\x60,;\\-][^\s"'\x60,;\\]{5,}`), "${1}[hidden]"},
+	// A name that marks a secret (also SECRET_KEY=, "access_token": and the same inside escaped JSON), then its value.
+	{regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|authorization)(?:[_-]?(?:key|id|value))?\\?["']?\s*[:=]\s*\\?["']?)[^\s"'\x60,;\\]{6,}`), "${1}[hidden]"},
 }
 
 // Mask hides what looks like a key, a token, a password or a private key.
@@ -296,8 +304,10 @@ type event struct {
 
 var (
 	rePeer        = regexp.MustCompile(`<cross-session-message\b([^>]*)>([\s\S]*?)</cross-session-message>`)
-	reFromName    = regexp.MustCompile(`from-name="([^"]*)"`)
-	reFromSession = regexp.MustCompile(`from-session="([^"]*)"`)
+	reFromName    = regexp.MustCompile(`(?:from-name|\sname)="([^"]*)"`)
+	reFromSession = regexp.MustCompile(`(?:from-session|\sfrom)="([^"]*)"`)
+	reAgentReport = regexp.MustCompile(`<agent-message\b[^>]*>([\s\S]*?)</agent-message>`)
+	reTaskIDs     = regexp.MustCompile(`<(?:task-id|tool-use-id|output-file|status|summary|note|usage)>[\s\S]*?</(?:task-id|tool-use-id|output-file|status|summary|note|usage)>`)
 	reTaskNotice  = regexp.MustCompile(`^\s*<task-notification>`)
 	reSummary     = regexp.MustCompile(`<summary>([\s\S]*?)</summary>`)
 	reTag         = regexp.MustCompile(`<[^>]+>`)
@@ -317,6 +327,13 @@ func promptEvent(raw any, at int64) *event {
 		}
 		return &event{Kind: "peer", At: at, From: name, Text: jsTrim(m[2])}
 	}
+	if m := reAgentReport.FindStringSubmatch(text); m != nil { // a sub-agent's report, however it came in
+		report := m[1]
+		if _, after, ok := strings.Cut(report, "The report follows:"); ok {
+			report = after
+		}
+		return &event{Kind: "notice", At: at, Text: "A sub-agent reported back: " + jsTrim(report)}
+	}
 	if reTaskNotice.MatchString(text) {
 		summary := "notice"
 		if m := reSummary.FindStringSubmatch(text); m != nil && jsTrim(m[1]) != "" {
@@ -326,13 +343,27 @@ func promptEvent(raw any, at int64) *event {
 		if strings.Contains(text, "claude-bridge") {
 			kind = "wake"
 		}
-		return &event{Kind: kind, At: at, Text: summary + ": " + reTag.ReplaceAllString(text, " ")}
+		// Its ids and output file say nothing to a reader; its summary and result do.
+		if rest := jsTrim(reTag.ReplaceAllString(reTaskIDs.ReplaceAllString(text, " "), " ")); rest != "" {
+			summary += ": " + rest
+		}
+		return &event{Kind: kind, At: at, Text: summary}
 	}
 	own := jsTrim(reReminder.ReplaceAllString(text, ""))
 	if own == "" {
 		return nil
 	}
 	return &event{Kind: "prompt", At: at, Text: own}
+}
+
+// metaEvent reads text Claude Code itself put in a user turn (isMeta): messages
+// from other sessions and sub-agents' reports stay; notes about images, usage
+// limits and local commands are not the user's words and are left out.
+func metaEvent(raw any, at int64) *event {
+	if ev := promptEvent(raw, at); ev != nil && ev.Kind != "prompt" {
+		return ev
+	}
+	return nil
 }
 
 type convInfo struct {
@@ -410,10 +441,18 @@ func readEvents(file string, want int64) ([]*event, convInfo, error) {
 				}
 			}
 		case "user":
+			if truthy(e["isCompactSummary"]) {
+				events = append(events, &event{Kind: "notice", At: at, Text: "The conversation was compacted here: its earlier part is summarized."})
+				continue
+			}
+			read := promptEvent
+			if truthy(e["isMeta"]) {
+				read = metaEvent
+			}
 			msg := getObj(e, "message")
 			switch c := msg["content"].(type) {
 			case string:
-				if ev := promptEvent(c, at); ev != nil {
+				if ev := read(c, at); ev != nil {
 					events = append(events, ev)
 				}
 			case []any:
@@ -433,7 +472,7 @@ func readEvents(file string, want int64) ([]*event, convInfo, error) {
 						}
 						events = append(events, ev)
 					case "text":
-						if ev := promptEvent(b["text"], at); ev != nil {
+						if ev := read(b["text"], at); ev != nil {
 							events = append(events, ev)
 						}
 					case "image":
@@ -684,7 +723,11 @@ var views = map[string]func(events []*event, limit int, full bool) []string{
 		}
 		var items []string
 		for _, c := range lastN(shell, limit) {
-			lines := append([]string{clock(c.At) + " " + describeCall(c, full) + failedMark(c)}, indent(lastLines(resultText(c), 6, 300))...)
+			out := lastLines(resultText(c), 6, 300)
+			if full {
+				out = lastLines(resultText(c), math.MaxInt32, math.MaxInt32)
+			}
+			lines := append([]string{clock(c.At) + " " + describeCall(c, full) + failedMark(c)}, indent(out)...)
 			items = append(items, strings.Join(lines, "\n"))
 		}
 		return items
@@ -926,10 +969,15 @@ func searchView(events []*event, query string, limit int, full bool) []string {
 		if e.Kind == "call" {
 			text = describeCall(e, true)
 		}
-		t := []rune(text)
+		if indexRunes(lowerRunes([]rune(text)), q) < 0 {
+			continue
+		}
+		// Secrets are hidden in the whole text first: a window cut around the
+		// words found could keep a password and drop the word that marks it.
+		t := []rune(Mask(text))
 		i := indexRunes(lowerRunes(t), q)
 		if i < 0 {
-			continue
+			continue // the words were part of a hidden secret
 		}
 		label := e.Kind
 		switch e.Kind {
@@ -1116,6 +1164,7 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 			if s.input != nil && truthy(s.input["file_path"]) {
 				caption += " (" + jsString(s.input["file_path"]) + ")"
 			}
+			caption = Mask(caption)
 			if len(s.img.Data) > maxImageChars {
 				out = append(out, DigestImage{Caption: fmt.Sprintf("%s: too large to pass on (%d KB)", caption, int64(math.Round(float64(len(s.img.Data))/1024)))})
 				continue
@@ -1154,11 +1203,16 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 			lines = append([]string{fmt.Sprintf("With the work of its %d sub-agent%s (names in brackets).", len(subs), plural(len(subs))), ""}, lines...)
 		}
 		body := strings.Join(lines, "\n")
-		if jsLen(body) > o.MaxChars {
+		var notes []string
+		if n := jsLen(body); n > o.MaxChars {
 			body = jsSlice(body, o.MaxChars) + "…"
+			notes = append(notes, fmt.Sprintf("The list is cut: %d more characters; a lower limit or max_chars (up to %d) shows them.", n-o.MaxChars, maxCharsTop))
 		}
 		if older {
-			body += fmt.Sprintf("\n\n(Older: skip=%d.)", o.Skip+o.Limit)
+			notes = append(notes, fmt.Sprintf("Older: skip=%d.", o.Skip+o.Limit))
+		}
+		if len(notes) > 0 {
+			body += "\n\n(" + strings.Join(notes, " ") + ")"
 		}
 		return Digest{Text: strings.Join(head, "\n") + body}, nil
 	}

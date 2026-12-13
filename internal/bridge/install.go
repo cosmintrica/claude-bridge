@@ -372,7 +372,7 @@ func readOrdered(file string) (*OMap, error) {
 	if err != nil {
 		return nil, err
 	}
-	v, err := ParseOrdered(data)
+	v, err := ParseOrdered(bytes.TrimPrefix(data, utf8BOM))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %v", file, err)
 	}
@@ -383,12 +383,47 @@ func readOrdered(file string) (*OMap, error) {
 	return m, nil
 }
 
+var utf8BOM = []byte("\ufeff")
+
+// writeAtomic replaces a file through a copy of its own beside it, so a
+// reader never sees half of it. A link is followed to the file it names, and
+// the file keeps its permissions.
 func writeAtomic(file string, data []byte) error {
-	tmp := file + ".claude-bridge.tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Lstat(file); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if target, err := filepath.EvalSymlinks(file); err == nil {
+				file = target
+			}
+		}
+		if fi, err := os.Stat(file); err == nil {
+			mode = fi.Mode().Perm()
+		}
+	}
+	tmp := fmt.Sprintf("%s.claude-bridge-%d.tmp", file, os.Getpid())
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, file)
+	if err := renameRetry(tmp, file); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// renameRetry: on Windows a file another program has open for a moment (an
+// antivirus scan, an editor, Claude Code reading its settings) cannot be
+// replaced until it lets go.
+func renameRetry(from, to string) error {
+	var err error
+	for i := 0; i < 6; i++ {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(50<<i) * time.Millisecond)
+	}
+	return err
 }
 
 var reIndent = regexp.MustCompile(`\n( +|\t)"`)
@@ -412,6 +447,9 @@ func writeJSONLike(file string, data *OMap) error {
 		return err
 	}
 	text := strings.ReplaceAll(pretty.String(), "\n", eol) + eol
+	if bytes.HasPrefix(old, utf8BOM) {
+		text = string(utf8BOM) + text
+	}
 	return writeAtomic(file, []byte(text))
 }
 
@@ -464,22 +502,29 @@ func installBinary(src, dst string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := dst + ".new"
+	tmp := fmt.Sprintf("%s.%d.new", dst, os.Getpid()) // two setups at once never share it
 	if err := copyFile(src, tmp); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	old := filepath.Join(dir, "old")
+	aside := ""
 	if _, err := os.Stat(dst); err == nil {
 		if err := os.MkdirAll(old, 0o755); err != nil {
+			os.Remove(tmp)
 			return err
 		}
-		aside := filepath.Join(old, fmt.Sprintf("%d-%s", time.Now().UnixMilli(), filepath.Base(dst)))
-		if err := os.Rename(dst, aside); err != nil {
+		aside = filepath.Join(old, fmt.Sprintf("%d-%s", time.Now().UnixMilli(), filepath.Base(dst)))
+		if err := renameRetry(dst, aside); err != nil {
 			os.Remove(tmp)
 			return err
 		}
 	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := renameRetry(tmp, dst); err != nil {
+		if aside != "" {
+			renameRetry(aside, dst) // the old program goes back, so the sessions' hooks keep working
+		}
+		os.Remove(tmp)
 		return err
 	}
 	// Copies no session runs any more can go; one still running stays for next time.
@@ -508,9 +553,10 @@ func backupFiles(home, action string, files ...string) (string, error) {
 		if err := os.WriteFile(to, data, 0o644); err != nil {
 			return "", err
 		}
-		a, _ := fileSHA(file)
+		// Checked against what was read: running sessions may rewrite the file meanwhile.
+		a := fmt.Sprintf("%x", sha256.Sum256(data))
 		b, _ := fileSHA(to)
-		if a == "" || a != b {
+		if a != b {
 			return "", fmt.Errorf("the backup of %s does not match; nothing was changed", file)
 		}
 	}
@@ -874,18 +920,23 @@ func planCodex(env Env, p Paths, install bool) (codexPlan, error) {
 		return c, err
 	}
 	c.config, c.wantConfig, c.wantHooks = string(data), string(data), c.hooks
+	bom := ""
+	text := c.config
+	if strings.HasPrefix(text, string(utf8BOM)) {
+		bom, text = string(utf8BOM), text[len(utf8BOM):]
+	}
 	if !install {
-		c.wantConfig = WithoutCodexEntry(c.config)
+		c.wantConfig = bom + WithoutCodexEntry(text)
 		c.wantHooks = cloneJSON(c.hooks).(*OMap)
 		dropBridgeHooks(c.wantHooks)
 		return c, nil
 	}
-	want, err := WithCodexEntry(c.config, p)
+	want, err := WithCodexEntry(text, p)
 	if err != nil {
 		c.problem = err.Error()
 		return c, nil
 	}
-	c.wantConfig, c.wantHooks = want, withHooks(c.hooks, CodexHooks(p))
+	c.wantConfig, c.wantHooks = bom+want, withHooks(c.hooks, CodexHooks(p))
 	return c, nil
 }
 

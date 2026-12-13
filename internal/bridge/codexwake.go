@@ -114,7 +114,7 @@ func rolloutTurn(file string, now int64) (running bool, endedAt int64) {
 		}
 	}
 	if !seen {
-		return true, 0 // a turn longer than the end read here, still writing
+		return off > 0, 0 // read whole and no turn in it: none runs; read in part: a turn longer than the part read
 	}
 	return running, endedAt
 }
@@ -344,6 +344,9 @@ func wakeRound(env Env, store *Store, row *Session, file string, c codexClient, 
 		if err != nil || own.Model == "" {
 			return false, 1
 		}
+		if own.Effort == "" { // the thread runs on its model's default: put that back, not the wake's "low"
+			own.Effort = defaultEffort(models, own.Model)
+		}
 		now := NowMS()
 		if codexBusy(store, key, file, now) {
 			continue // its user started a turn meanwhile
@@ -361,7 +364,17 @@ func wakeRound(env Env, store *Store, row *Session, file string, c codexClient, 
 		}
 		lock.w.Model, lock.w.Effort = own.Model, own.Effort
 		lock.put(NowMS())
+		before := fileSize(file)
 		runErr := c.Run(key, row.Cwd, model, effort, codexWakePrompt(msgs, model))
+		if runErr != nil && file != "" && fileSize(file) == before {
+			// Its turn never started (Codex refused or failed at once): the
+			// messages wait for the next wake-up instead of being spent.
+			ids := make([]int64, len(msgs))
+			for i, m := range msgs {
+				ids[i] = m.ID
+			}
+			store.Unwake(key, ids)
+		}
 		if err := c.Restore(key, own); err != nil {
 			keep = true // the next wake of this thread puts them back first
 			return true, 1
@@ -448,6 +461,23 @@ func codexWakeModel(env Env, models []codexModel) (string, string) {
 	return firstNonEmpty(best.ID, best.Model), lowestEffort(best.Efforts)
 }
 
+// defaultEffort is a model's own default reasoning effort, from Codex's model list.
+func defaultEffort(models []codexModel, model string) string {
+	for _, m := range models {
+		if m.ID == model || m.Model == model {
+			return m.Default
+		}
+	}
+	return ""
+}
+
+func fileSize(file string) int64 {
+	if fi, err := os.Stat(file); err == nil {
+		return fi.Size()
+	}
+	return -1
+}
+
 // lowestEffort is "low" when the model has it, else its cheapest.
 func lowestEffort(efforts []string) string {
 	for _, want := range []string{"low", "minimal", "medium"} {
@@ -466,6 +496,7 @@ type codexSettings struct{ Model, Effort string }
 
 type codexModel struct {
 	ID, Model, Description string
+	Default                string // its default reasoning effort
 	Hidden                 bool
 	Efforts                []string
 }
@@ -514,6 +545,7 @@ func parseCodexModels(raw json.RawMessage) ([]codexModel, error) {
 			Description string            `json:"description"`
 			Hidden      bool              `json:"hidden"`
 			Efforts     []json.RawMessage `json:"supportedReasoningEfforts"`
+			Default     json.RawMessage   `json:"defaultReasoningEffort"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
@@ -522,6 +554,12 @@ func parseCodexModels(raw json.RawMessage) ([]codexModel, error) {
 	var out []codexModel
 	for _, d := range res.Data {
 		m := codexModel{ID: d.ID, Model: d.Model, Description: d.Description, Hidden: d.Hidden}
+		var def struct {
+			ReasoningEffort string `json:"reasoningEffort"`
+		}
+		if json.Unmarshal(d.Default, &m.Default) != nil && json.Unmarshal(d.Default, &def) == nil {
+			m.Default = def.ReasoningEffort
+		}
 		for _, raw := range d.Efforts {
 			var name string
 			var obj struct {
