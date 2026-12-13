@@ -31,6 +31,7 @@ const (
 	MaxNote               = 200_000    // characters
 	KeepDays        int64 = 30         // old messages, closed sessions and finished handoffs go after this
 	StaleClaimDays  int64 = 2          // claims of a session not seen for this long go
+	ReopenMS        int64 = 60_000     // a session back this soon after closing (its tools restarted) keeps its claims
 	SchemaVersion         = 3
 )
 
@@ -252,6 +253,7 @@ type Resource struct {
 	Resource string `db:"resource" json:"resource"`
 	Label    string `db:"label" json:"label"`
 	Kind     string `db:"kind" json:"kind"`
+	Alias    string `db:"-" json:"-"` // the key older versions gave the path as written
 }
 
 type Claim struct {
@@ -504,6 +506,14 @@ func (s *Store) tx(fn func() error) error {
 	if _, err := s.conn.ExecContext(s.ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
+	// The server answers a tool that panicked and goes on: an open transaction
+	// would keep every session's writes waiting.
+	defer func() {
+		if p := recover(); p != nil {
+			s.conn.ExecContext(s.ctx, "ROLLBACK")
+			panic(p)
+		}
+	}()
 	if err := fn(); err != nil {
 		s.conn.ExecContext(s.ctx, "ROLLBACK")
 		return err
@@ -588,6 +598,9 @@ func (s *Store) UpsertSession(in SessionInput, now int64) (*Session, error) {
 	if short == "" {
 		short = ShortID(in.Key)
 	}
+	if err := s.dropClaimsOfClosed(in.Key, now); err != nil {
+		return nil, err
+	}
 	_, err := s.exec(upsertSessionSQL,
 		sql.Named("key", in.Key),
 		sql.Named("short", short),
@@ -614,19 +627,26 @@ func (s *Store) MarkTold(key string, now int64) error {
 }
 
 func (s *Store) Touch(key string, now int64) error {
+	if err := s.dropClaimsOfClosed(key, now); err != nil {
+		return err
+	}
 	_, err := s.exec("UPDATE sessions SET last_seen = ?, closed_at = NULL WHERE key = ?", now, key)
 	return err
 }
 
-// CloseSession is a clean exit: the session leaves the active list and its claims end.
+// CloseSession is a clean exit: the session leaves the active list and its
+// claims stop counting. Back within ReopenMS (its tools restarted, the window
+// is the same), it has them again; later, they are gone.
 func (s *Store) CloseSession(key string, now int64) error {
-	return s.tx(func() error {
-		if _, err := s.exec("UPDATE sessions SET closed_at = ?, waiter_pid = NULL WHERE key = ?", now, key); err != nil {
-			return err
-		}
-		_, err := s.exec("DELETE FROM claims WHERE owner_key = ?", key)
-		return err
-	})
+	_, err := s.exec("UPDATE sessions SET closed_at = ? WHERE key = ?", now, key)
+	return err
+}
+
+// dropClaimsOfClosed: a session coming back after a real close starts without
+// the claims it had.
+func (s *Store) dropClaimsOfClosed(key string, now int64) error {
+	_, err := s.exec("DELETE FROM claims WHERE owner_key IN (SELECT key FROM sessions WHERE key = ? AND closed_at < ?)", key, now-ReopenMS)
+	return err
 }
 
 func (s *Store) Session(key string) (*Session, error) {
@@ -1066,6 +1086,9 @@ func (s *Store) claimInTx(owner *Session, items []Resource, note string, minutes
 	var conflicts []ClaimConflict
 	for _, item := range items {
 		found, err := s.Conflicts(owner.Key, item.Resource, now)
+		if err == nil && len(found) == 0 && item.Alias != "" {
+			found, err = s.Conflicts(owner.Key, item.Alias, now) // claimed by an older version
+		}
 		if err != nil {
 			return ClaimResult{}, err
 		}
@@ -1232,8 +1255,10 @@ func (s *Store) TakeHandoff(id int64, taker *Session, now int64) (TakeResult, er
 		}
 		var moved, fresh []Resource
 		for _, item := range items {
-			// An expired claim is not moved: it is claimed afresh below, or reported as held.
-			r, err := s.exec("UPDATE claims SET owner_key = ?, created_at = ? WHERE resource = ? AND owner_key = ? AND (expires_at IS NULL OR expires_at > ?)", taker.Key, now, item.Resource, h.FromKey, now)
+			// An expired claim, or one that ended when its author closed, is not
+			// moved: it is claimed afresh below, or reported as held.
+			r, err := s.exec(`UPDATE claims SET owner_key = ?, created_at = ? WHERE resource = ? AND owner_key = ? AND (expires_at IS NULL OR expires_at > ?)
+        AND owner_key NOT IN (SELECT key FROM sessions WHERE closed_at IS NOT NULL)`, taker.Key, now, item.Resource, h.FromKey, now)
 			if err != nil {
 				return err
 			}
@@ -1305,6 +1330,9 @@ func (s *Store) Tidy(now int64) (bool, error) {
 		// A session that ended without closing (a crash, a killed window) kept
 		// its claims; they no longer count, and would come back with it.
 		if _, err := s.exec("DELETE FROM claims WHERE owner_key IN (SELECT key FROM sessions WHERE last_seen < ?)", now-StaleClaimDays*24*3600_000); err != nil {
+			return err
+		}
+		if _, err := s.exec("DELETE FROM claims WHERE owner_key IN (SELECT key FROM sessions WHERE closed_at < ?)", now-ReopenMS); err != nil {
 			return err
 		}
 		for _, q := range []string{

@@ -2,6 +2,10 @@ module github.com/cosmintrica/claude-bridge
 
 go 1.27.3
 
+// Release builds take Go's first frozen crypto (GOFIPS140=v1.0.0-c2097c7c): later
+// ones reserve 32 MB that Windows counts in every process. FIPS mode stays off.
+godebug fips140=off
+
 require modernc.org/sqlite v1.38.2
 
 require (

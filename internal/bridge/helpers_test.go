@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 	case "sleep":
 		time.Sleep(20 * time.Second)
 		os.Exit(0)
+	case "fake-claude": // plays the claude command: removes the entry, then refuses to add it
+		os.Exit(fakeClaude(os.Args[1:]))
 	case "codex-parent": // plays Codex: runs a hook, then stays, as the process running the turn
 		child := exec.Command(os.Getenv("BRIDGE_TEST_BIN"), "-test.run=^$")
 		child.Env = append(os.Environ(), "BRIDGE_TEST_MODE=hook")

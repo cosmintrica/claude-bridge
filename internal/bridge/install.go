@@ -52,14 +52,35 @@ func McpEntry(p Paths) *OMap {
 // the same in all of them. "exit $LASTEXITCODE" keeps the program's exit code:
 // PowerShell would turn the 2 that wakes a session into 1, while in Bash and sh
 // the unset variable leaves a plain "exit", which keeps the last command's code too.
-// A path with a space has to be quoted, which PowerShell does not run; the hooks
-// then simply do nothing.
+// A path with a space is written in its short form (C:/Users/JOHNSM~1/...), which
+// has none. Quoted, PowerShell would not run it (a quoted path is text there, and
+// every hook would fail); that is the last resort, for disks without short names.
 func HookCommand(p Paths, mode string) string {
 	bin := p.Binary
 	if strings.ContainsAny(bin, " \t") {
-		bin = `"` + bin + `"`
+		if short := withoutSpaces(bin); short != "" {
+			bin = short
+		} else {
+			bin = `"` + bin + `"`
+		}
 	}
 	return bin + " hook " + mode + "; exit $LASTEXITCODE"
+}
+
+// withoutSpaces is p with its folders up to the last one with a space in their
+// short form; "" when the disk keeps no short names (or outside Windows).
+func withoutSpaces(p string) string {
+	long := filepath.FromSlash(p)
+	i := strings.LastIndexAny(long, " \t")
+	prefix, rest := long, ""
+	if end := strings.IndexAny(long[i:], `\/`); end >= 0 {
+		prefix, rest = long[:i+end], long[i+end:]
+	}
+	short := shortPath(prefix)
+	if short == "" || strings.ContainsAny(short, " \t") {
+		return ""
+	}
+	return fwd(short + rest)
 }
 
 func BridgeHooks(p Paths) *OMap {
@@ -634,8 +655,21 @@ func setMcp(env Env, global string, want *OMap) error {
 		for _, a := range args.([]any) {
 			all = append(all, a.(string))
 		}
-		return claudeCLI(env, all...)
+		err := claudeCLI(env, all...)
+		if err == nil {
+			return nil
+		}
+		// Removed but not added again: the sessions would lose their bridge
+		// tools, so the entry goes into the file directly.
+		if putMcp(global, want) != nil {
+			return err
+		}
+		return nil
 	}
+	return putMcp(global, want)
+}
+
+func putMcp(global string, want *OMap) error {
 	j, err := readOrdered(global)
 	if err != nil {
 		return err
@@ -976,11 +1010,16 @@ func Setup(args []string, env Env, out io.Writer) int {
 		return fail(err)
 	}
 	var wantMcp *OMap
-	wantSettings := WithoutBridge(settings)
 	if action == "install" {
 		wantMcp = McpEntry(p)
-		wantSettings = WithBridge(settings, p)
 	}
+	settingsFor := func(settings *OMap) *OMap {
+		if action == "install" {
+			return WithBridge(settings, p)
+		}
+		return WithoutBridge(settings)
+	}
+	wantSettings := settingsFor(settings)
 	mcpChange := currentMcp(global) != nil
 	if action == "install" {
 		mcpChange = !mcpMatches(currentMcp(global), wantMcp)
@@ -1075,6 +1114,11 @@ func Setup(args []string, env Env, out io.Writer) int {
 			}
 		}
 		if settingsChange {
+			// Read again: a session may have written the file meanwhile (the
+			// claude commands above take seconds); what it wrote stays.
+			if fresh, err := readOrdered(settingsFile); err == nil {
+				wantSettings = settingsFor(fresh)
+			}
 			if err := writeJSONLike(settingsFile, wantSettings); err != nil {
 				fmt.Fprintf(out, "%v\n", err)
 			}

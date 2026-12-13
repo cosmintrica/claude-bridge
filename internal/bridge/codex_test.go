@@ -255,8 +255,13 @@ func TestCodexHooksJoinTellUnreadAddTheThreadGuardEditsAndContinueTheTurn(t *tes
 	eq(t, r.code, 0)
 	row, _ = h.s.Session(codexThreadID)
 	eq(t, row.ClosedAt != 0, true, "off the bridge")
-	claims, _ := h.s.ClaimsOf(codexThreadID, NowMS())
-	eq(t, len(claims), 0, "its claims end")
+	held, _ := h.s.ListClaims(NowMS())
+	for _, c := range held {
+		eq(t, c.OwnerKey != codexThreadID, true, "its claims end")
+	}
+	mustOK(t, h.s.Touch(codexThreadID, NowMS()+ReopenMS+1))
+	claims, _ := h.s.ClaimsOf(codexThreadID, NowMS()+ReopenMS+1)
+	eq(t, len(claims), 0, "and do not come back with it")
 }
 
 func TestTheServerCodexStartsKnowsTheThreadFromTheHookOrFromItsMeta(t *testing.T) {

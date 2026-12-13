@@ -59,14 +59,41 @@ var secrets = []secretRule{
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`), "[token hidden]"},
 	{regexp.MustCompile(`\b(?:sk|rk)_(?:(?:live|test)_[A-Za-z0-9]{10,}|[A-Za-z0-9]{32,})`), "[key hidden]"},
 	{regexp.MustCompile(`\b(?:whsec_[A-Za-z0-9+/=]{16,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ya29\.[0-9A-Za-z_-]{20,}|re_[A-Za-z0-9]{8}_[A-Za-z0-9]{16,}|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{16,})`), "[token hidden]"},
+	{regexp.MustCompile(`\b(?:xapp-\d-[A-Za-z0-9-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}|EAA[A-Za-z0-9]{50,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|nfp_[A-Za-z0-9]{30,}|\d{8,10}:AA[A-Za-z0-9_-]{30,})`), "[token hidden]"},
+	{regexp.MustCompile(`(?i)https://(?:hooks\.slack\.com/(?:services|workflows|triggers)|(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks)/[A-Za-z0-9/_-]{10,}`), "[webhook hidden]"},
+	// A database's address: its password may hold "/" or "@" (up to the last "@").
+	{regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver|s?ftp|smtps?|ldaps?)://[^\s/:@'"]{1,200}:)[^\s'"]{3,200}@`), "${1}[hidden]@"},
 	{regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]{1,20}://[^\s/:@'"]{1,200}:)[^\s@/'"]{3,200}@`), "${1}[hidden]@"},
-	{regexp.MustCompile(`(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{16,}=*`), "${1}[hidden]"},
-	{regexp.MustCompile(`(?i)(authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/]{8,}={0,2}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{8,}=*`), "${1}[hidden]"},
+	// Authorization: a scheme and the secret, or a long secret alone (so a scheme
+	// before a token already hidden is never taken for the secret).
+	{regexp.MustCompile(`(?i)(authorization\\?["']?\s*[:=]\s*\\?["']?)(?:((?:Bearer|Basic|Token|Digest|Bot|Negotiate|NTLM|ApiKey|OAuth)\s+)[^\s"'\x60,;\\\[][^\s"'\x60,;\\]{3,}|[^\s"'\x60,;\\\[][^\s"'\x60,;\\]{9,})`), "${1}${2}[hidden]"},
 	{regexp.MustCompile(`(?i)(\bcurl\b[^\n]*?\s(?:-u|--user)\s+["']?[^\s:'"]+:)[^\s'"]{3,}`), "${1}[hidden]"},
-	{regexp.MustCompile(`(?i)(--(?:password|passwd|token|secret|api[_-]?key)\s+["']?)[^\s"'\x60,;\\-][^\s"'\x60,;\\]{5,}`), "${1}[hidden]"},
-	// A name that marks a secret (also SECRET_KEY=, "access_token": and the same inside escaped JSON), then its value.
-	{regexp.MustCompile(`(?i)((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|authorization)(?:[_-]?(?:key|id|value))?\\?["']?\s*[:=]\s*\\?["']?)[^\s"'\x60,;\\]{6,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(--(?:password|passwd|token|secret|api[_-]?key|cookie)\s+["']?)[^\s"'\x60,;\\-][^\s"'\x60,;\\]{5,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(\b(?i:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n]*?\s-p)[^\s'"]{3,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(\bsshpass\b[^\n]*?\s-p\s*["']?)[^\s'"]{2,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(\baws_secret_access_key\s+["']?)[A-Za-z0-9/+=]{20,}`), "${1}[hidden]"},
+	// A cookie is name=value (so "cookie: the banner" stays).
+	{regexp.MustCompile(`(?i)(\b(?:set-)?cookie\\?["']?\s*[:=]\s*\\?["']?)[^\s=;"'\\]{1,100}=[^\r\n"'\\]*`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)(\b(?:pin|pin[_ -]?code|passcode)\\?["']?\s*[:=]\s*\\?["']?)\d{4,8}\b`), "${1}[hidden]"},
+	// A name that marks a secret (also SECRET_KEY=, "access_token": and the same
+	// inside escaped JSON), then its value: whole when quoted, else one word, of 4
+	// characters after a password's or an API key's name and of 6 after the others
+	// (code such as token = null or token: u64 stays).
+	{regexp.MustCompile(`(?i)(` + secretName + `")[^"\n]{1,300}"`), `${1}[hidden]"`},
+	{regexp.MustCompile(`(?i)(` + secretName + `\\")(?:[^"\\\n]|\\[^"\n]){1,300}\\"`), `${1}[hidden]\"`},
+	{regexp.MustCompile(`(?i)(` + secretName + `')[^'\n]{1,300}'`), `${1}[hidden]'`},
+	{regexp.MustCompile(`(?i)((?:` + passwordNames + `)` + secretEnd + `\\?["']?)[^\s"'\x60,;\\\[][^\s"'\x60,;\\]{3,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(?i)((?:` + otherSecretNames + `)` + secretEnd + `\\?["']?)[^\s"'\x60,;\\\[][^\s"'\x60,;\\]{5,}`), "${1}[hidden]"},
 }
+
+// secretName is a name that marks a secret, its quote and what sets it (: = := =>).
+const (
+	passwordNames    = `password|passwd|passphrase|api[_-]?key`
+	otherSecretNames = `secret|token|access[_-]?key|account[_-]?key|private[_-]?key|client[_-]?secret`
+	secretEnd        = `(?:[_-]?(?:key|id|value))?\\?["']?\s*(?::=|=>|[:=])\s*`
+	secretName       = `(?:` + passwordNames + `|` + otherSecretNames + `)` + secretEnd
+)
 
 // Mask hides what looks like a key, a token, a password or a private key.
 func Mask(text string) string {
@@ -1128,7 +1155,7 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 		if enough || info.Read >= info.Size || size >= 128*mb {
 			break
 		}
-		size *= 4
+		size = min(size*4, 128*mb)
 	}
 	title := info.Title
 	if title == "" && isCodexRollout(file) {
@@ -1276,25 +1303,32 @@ type quick struct{ Title, Cwd, Branch, FirstPrompt string }
 
 func quickInfo(file string) quick {
 	var out quick
-	tail, err := readTail(file, 256*1024)
-	if err != nil {
-		return out
-	}
-	for i := len(tail.lines) - 1; i >= 0 && !(out.Title != "" && out.Cwd != ""); i-- {
-		l := tail.lines[i]
-		if out.Title == "" && strings.Contains(l, `"custom-title"`) {
-			var e jobj
-			if json.Unmarshal([]byte(l), &e) != nil {
-				return out // as the Node version: a broken title line ends the look
-			}
-			out.Title = jsString(e["customTitle"])
+	// One long line at the end (a big tool result) can fill the first look:
+	// then a longer one, so the conversation keeps its folder.
+	for _, want := range []int64{256 * 1024, 4 * mb} {
+		tail, err := readTail(file, want)
+		if err != nil {
+			return out
 		}
-		if out.Cwd == "" && strings.Contains(l, `"cwd":"`) {
-			var e jobj
-			if json.Unmarshal([]byte(l), &e) == nil {
-				out.Cwd = jsString(e["cwd"])
-				out.Branch = jsString(e["gitBranch"])
+		for i := len(tail.lines) - 1; i >= 0 && !(out.Title != "" && out.Cwd != ""); i-- {
+			l := tail.lines[i]
+			if out.Title == "" && strings.Contains(l, `"custom-title"`) {
+				var e jobj
+				if json.Unmarshal([]byte(l), &e) != nil {
+					return out // as the Node version: a broken title line ends the look
+				}
+				out.Title = jsString(e["customTitle"])
 			}
+			if out.Cwd == "" && strings.Contains(l, `"cwd":"`) {
+				var e jobj
+				if json.Unmarshal([]byte(l), &e) == nil {
+					out.Cwd = jsString(e["cwd"])
+					out.Branch = jsString(e["gitBranch"])
+				}
+			}
+		}
+		if out.Cwd != "" || tail.read >= tail.size {
+			break
 		}
 	}
 	if out.Title == "" {

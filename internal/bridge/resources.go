@@ -94,6 +94,28 @@ func fromShellPath(p string) string {
 	return p
 }
 
+// realPath follows the links in the part of a path that exists (a project
+// moved to another drive leaves a junction in its place); the rest is kept.
+func realPath(p string) string {
+	if !filepath.IsAbs(p) {
+		return p
+	}
+	rest := ""
+	for dir := p; ; {
+		if real, ok := finalPath(dir); ok {
+			return filepath.Join(real, rest)
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			return p
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = up
+	}
+}
+
+func asWritten(p string) string { return p }
+
 func PathResource(input, cwd string) (Resource, error) {
 	raw := fromShellPath(jsTrim(input))
 	if raw == "" {
@@ -101,6 +123,17 @@ func PathResource(input, cwd string) (Resource, error) {
 	}
 	abs := resolvePath(cwd, raw)
 	dir := strings.HasSuffix(raw, "/") || strings.HasSuffix(raw, `\`) || isDir(abs)
+	// One file reached through two paths (a junction and the folder it points
+	// to) gets one key. Older versions keyed the path as written: Alias.
+	res := pathResource(abs, dir, realPath)
+	if written := pathResource(abs, dir, asWritten); written.Resource != res.Resource {
+		res.Alias = written.Resource
+	}
+	return res, nil
+}
+
+func pathResource(abs string, dir bool, follow func(string) string) Resource {
+	abs = follow(abs)
 	var key, shown string
 	if repo := FindRepo(abs); repo != nil {
 		// The same file in any worktree gets the key of its copy in the main folder.
@@ -108,6 +141,7 @@ func PathResource(input, cwd string) (Resource, error) {
 		if err != nil || rel == "." {
 			rel = ""
 		}
+		repo.Main = follow(repo.Main)
 		key = "path:" + normPath(filepath.Join(repo.Main, rel))
 		var parts []string
 		for _, p := range []string{filepath.Base(repo.Main), strings.ReplaceAll(rel, `\`, "/")} {
@@ -130,7 +164,7 @@ func PathResource(input, cwd string) (Resource, error) {
 			shown += "/"
 		}
 	}
-	return Resource{Resource: key, Label: shown, Kind: kind}, nil
+	return Resource{Resource: key, Label: shown, Kind: kind}
 }
 
 var reTrailingSlashes = regexp.MustCompile(`[\\/]+$`)

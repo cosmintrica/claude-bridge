@@ -230,6 +230,9 @@ func guardFiles(store *Store, input jobj, files []string, out io.Writer) {
 			continue
 		}
 		held, err := store.Conflicts(meKey, res.Resource, NowMS())
+		if err == nil && len(held) == 0 && res.Alias != "" {
+			held, err = store.Conflicts(meKey, res.Alias, NowMS()) // claimed by an older version
+		}
 		if err != nil || len(held) == 0 {
 			continue
 		}
@@ -296,8 +299,13 @@ func hookWait(store *Store, env Env, me *Session, errOut io.Writer) int {
 	beat := time.Now()
 	for time.Now().Before(end) {
 		time.Sleep(pollEvery)
-		if w, err := store.WaiterOf(me.Key); err == nil && w != pid {
+		row, _ := store.Session(me.Key)
+		if row != nil && row.WaiterPid != pid {
 			return 0 // a newer wait took over
+		}
+		closed := row != nil && row.ClosedAt != 0
+		if closed && NowMS()-row.ClosedAt > ReopenMS {
+			return 0 // the session closed (when only its tools restart, it is back at once)
 		}
 		if sessionPid != 0 && !IsAlive(sessionPid) {
 			return 0 // the session is gone
@@ -306,11 +314,12 @@ func hookWait(store *Store, env Env, me *Session, errOut io.Writer) int {
 			if sessionPid != 0 && !sameProcess(sessionPid, sessionStarted) {
 				return 0 // the session is gone, and another program got its id
 			}
-			store.Touch(me.Key, NowMS())
+			if !closed {
+				store.Touch(me.Key, NowMS())
+			}
 			beat = time.Now()
 		}
 		if msgs, err := store.TakeWake(me.Key, NowMS()); err == nil && len(msgs) > 0 {
-			row, _ := store.Session(me.Key)
 			if row == nil {
 				row = me
 			}

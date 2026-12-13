@@ -275,6 +275,65 @@ func TestMaskingCatchesMoreKindsOfSecretsAndStillLeavesOrdinaryText(t *testing.T
 	}
 }
 
+func TestMaskingCatchesCookiesQuotedPasswordsCommandLinesAndWebhooks(t *testing.T) {
+	pw := "Hunter2" + "Pass"
+	quoted := "correct " + "horse battery"
+	sid := "9f8e7d6c" + "5b4a3928" + "1706f5e4"
+	aws := "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY"
+	slack := "https://hooks.slack.com/services/" + "T0000/B0000/" + "XXXXXXXXXXXX"
+	keyName := "PRIVATE " + "KEY"
+	for _, c := range []struct{ in, want string }{
+		{"Set-Cookie: sid=" + sid + "; Path=/", "Set-Cookie: [hidden]"},
+		{"curl -H 'Cookie: sessionid=" + sid + "' https://x.test", "curl -H 'Cookie: [hidden]' https://x.test"},
+		{"postgres://admin:ab/cd+" + pw + "@host/app", "postgres://admin:[hidden]@host/app"},
+		{"mongodb+srv://admin:p@ss" + pw + "@cluster.test/db", "mongodb+srv://admin:[hidden]@cluster.test/db"},
+		{passwordWord + `: "` + quoted + `"`, passwordWord + `: "[hidden]"`},
+		{`{"client_` + `secret": "` + quoted + `"}`, `{"client_secret": "[hidden]"}`},
+		{"client_" + "secret = '" + quoted + "'", "client_secret = '[hidden]'"},
+		{passwordWord + ` := "` + pw + `"`, passwordWord + ` := "[hidden]"`},
+		{passwordWord + "=Ab1!", passwordWord + "=[hidden]"},
+		{"x-api-" + "key: 12345", "x-api-key: [hidden]"},
+		{"Authorization: Bearer " + "abc123" + "xyz", "Authorization: Bearer [hidden]"},
+		{"Authorization: token " + "ghp_" + "short", "Authorization: token [hidden]"},
+		{`"Authorization": "Bearer ` + "abc123" + `xyz"`, `"Authorization": "Bearer [hidden]"`},
+		{"Authorization: " + "abcdef" + "1234567890", "Authorization: [hidden]"},
+		{"Authorization: Bearer " + "eyJ" + "hbGciOiJIUzI1" + ".eyJzdWIiOiIx" + ".SflKxwRJSMeK", "Authorization: Bearer [token hidden]"},
+		{"mysql -u root -p" + pw + " shop", "mysql -u root -p[hidden] shop"},
+		{"sshpass -p '" + pw + "' ssh me@host", "sshpass -p '[hidden]' ssh me@host"},
+		{"aws configure set aws_secret_" + "access_key " + aws, "aws configure set aws_secret_access_key [hidden]"},
+		{"curl -X POST " + slack, "curl -X POST [webhook hidden]"},
+		{"PIN: " + "4821", "PIN: [hidden]"},
+		{`"private_` + `key": "-----BEGIN ` + keyName + `-----\nMIIE\n-----END ` + keyName + `-----\n"`, `"private_key": "[hidden]"`},
+	} {
+		eq(t, Mask(c.in), c.want, c.in)
+	}
+	for _, plain := range []string{"redis://localhost:6379/0", "git show 3f2a1b9c4d5e6f708192a3b4c5d6e7f8091a2b3c",
+		"id aaaaaaaa-1111-4222-8333-444444444444", "mkdir -p src/components", "mysql -h db -P 3306 -u app -p",
+		"the cookie banner", "tokens: 1234", "pin: the map", "Authorization: Bearer [hidden]",
+		// Code and prose seen in real conversations: names like token, short values.
+		"let token = null;", "fn frame_posted(token: u64) -> bool", "'privateAccount': False, 'secret': False",
+		`{"pagingToken":null,"items":[]}`, "Fixed the login (cookie: the consent banner)"} {
+		eq(t, Mask(plain), plain)
+	}
+}
+
+// The listing reads the end of a conversation; a last line longer than that
+// look (a big tool result) left the conversation without its folder.
+func TestAConversationEndingInOneHugeLineKeepsItsFolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "projects", "-work-big")
+	mustOK(t, os.MkdirAll(dir, 0o755))
+	type m = map[string]any
+	at := time.Now().UTC().Format(time.RFC3339)
+	lines := []string{
+		jsonLine(t, m{"type": "user", "message": m{"role": "user", "content": "Read the big log"}, "timestamp": at, "cwd": "/work/big", "gitBranch": "main"}),
+		jsonLine(t, m{"type": "user", "message": m{"role": "user", "content": []any{m{"type": "tool_result", "tool_use_id": "x", "content": strings.Repeat("log line\n", 40_000)}}}, "timestamp": at}),
+	}
+	file := filepath.Join(dir, testSessionID+".jsonl")
+	mustOK(t, os.WriteFile(file, []byte(strings.Join(lines, "\n")+"\n"), 0o644))
+	q := quickInfo(file)
+	eq(t, []string{q.Cwd, q.Branch}, []string{"/work/big", "main"})
+}
+
 func writeLinesFile(t *testing.T, lines []any) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "projects", "-work-pages")

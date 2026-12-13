@@ -72,7 +72,10 @@ func hookCodex(store *Store, env Env, input jobj, out io.Writer) int {
 		codexPreTool(store, input, out, now)
 	case "SessionEnd":
 		markCodexTurn(store, sid, 0)
-		store.CloseSession(sid, now)
+		// The Codex a wake started ends after its turn; the thread itself goes on.
+		if env[codexWakeRunEnv] == "" && !readCodexWake(store, sid).running(now) {
+			store.CloseSession(sid, now)
+		}
 	case "SessionStart":
 		noteCodexProgram(store)
 		if me := codexJoin(store, env, input, now); me != nil {

@@ -126,6 +126,38 @@ func TestCommandsCarryNoQuotesSoPowerShellGitBashAndShReadThemAlike(t *testing.T
 	eq(t, CompactJSON(WithoutBridge(WithBridge(theirs, spaced))), theirsJSON, "a quoted path is found too")
 }
 
+// Claude Code may run the hooks through PowerShell, which takes a quoted path for
+// text: "C:/Users/some one/..." hook stop failed there with a ParserError.
+func TestAHookPathWithASpaceRunsInPowerShellByItsShortName(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("PowerShell runs the hooks on Windows")
+	}
+	home := filepath.Join(t.TempDir(), "some one", ".claude-bridge")
+	p := PathsFor(home, "claude-bridge.exe")
+	bin := filepath.FromSlash(p.Binary)
+	mustOK(t, os.MkdirAll(filepath.Dir(bin), 0o755))
+	if s := shortPath(filepath.Dir(home)); s == "" || strings.Contains(s, " ") {
+		t.Skip("this disk keeps no short names")
+	}
+	self, err := os.ReadFile(os.Args[0])
+	mustOK(t, err)
+	mustOK(t, os.WriteFile(bin, self, 0o755))
+	run := func(command string) (int, string) {
+		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+		cmd.Env = cleanEnv(map[string]string{"BRIDGE_TEST_MODE": "hook", "BRIDGE_TEST_HOOK": "guard", "CLAUDE_BRIDGE_HOME": t.TempDir()})
+		cmd.Stdin = strings.NewReader(`{"session_id":"x","tool_input":{"file_path":"a.txt"}}`)
+		out, _ := cmd.CombinedOutput()
+		return cmd.ProcessState.ExitCode(), string(out)
+	}
+	command := HookCommand(p, "guard")
+	notMatch(t, command, `some one|"`)
+	match(t, command, `^\S+~\d/\.claude-bridge/bin/claude-bridge\.exe hook guard; exit \$LASTEXITCODE$`)
+	code, out := run(command)
+	eq(t, code, 0, out)
+	code, out = run(`"` + p.Binary + `" hook guard; exit $LASTEXITCODE`)
+	eq(t, code != 0, true, "quoted, as before: "+out)
+}
+
 func TestSettingsFilesKeepTheirIndentLineEndingsAndKeyOrder(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "settings.json")
 	original := "{\r\n\t\"zeta\": 1,\r\n\t\"alpha\": {\r\n\t\t\"b\": [],\r\n\t\t\"a\": \"<&>\"\r\n\t}\r\n}\r\n"
@@ -218,6 +250,87 @@ func TestSetupInstallsOverTheNodeVersionAndRemovesCleanly(t *testing.T) {
 	eq(t, sameJSON(got, parsed(t, `{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo their own"}]}]},"permissions":{"allow":["Bash(ls)"]}}`)), true, CompactJSON(got))
 	g, _ = readOrdered(filepath.Join(config, ".claude.json"))
 	eq(t, CompactJSON(path(t, g, "mcpServers")), `{"other":{"type":"stdio","command":"x"}}`)
+}
+
+// fakeClaude plays "claude": "mcp remove" takes the entry out, "mcp add" fails
+// after a running session wrote settings.json, and the rest succeeds.
+func fakeClaude(args []string) int {
+	if len(args) < 2 || args[0] != "mcp" {
+		return 0
+	}
+	switch args[1] {
+	case "remove":
+		if os.WriteFile(os.Getenv("BRIDGE_TEST_GLOBAL"), []byte(`{"mcpServers": {}}`), 0o644) != nil {
+			return 1
+		}
+	case "add":
+		file := os.Getenv("BRIDGE_TEST_SETTINGS")
+		settings, err := readOrdered(file)
+		if err != nil {
+			return 1
+		}
+		settings.Set("theme", "dark")
+		writeJSONLike(file, settings)
+		return 1
+	}
+	return 0
+}
+
+func TestSetupKeepsTheBridgeWhenClaudeRefusesTheAddAndASessionsSettingsChange(t *testing.T) {
+	bin := t.TempDir()
+	self, err := os.ReadFile(os.Args[0])
+	mustOK(t, err)
+	name := "claude"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	mustOK(t, os.WriteFile(filepath.Join(bin, name), self, 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if found, err := exec.LookPath("claude"); err != nil || filepath.Dir(found) != bin {
+		t.Fatalf("the real claude command would run: %q %v", found, err) // never let a test touch the real settings
+	}
+	home := filepath.Join(t.TempDir(), ".claude-bridge")
+	config := t.TempDir()
+	settingsFile, global := filepath.Join(config, "settings.json"), filepath.Join(config, ".claude.json")
+	mustOK(t, os.WriteFile(settingsFile, []byte(`{"model": "opus"}`), 0o644))
+	mustOK(t, os.WriteFile(global, []byte(`{"mcpServers": {"claude-bridge": {"type": "stdio", "command": "old", "args": ["serve"], "env": {}}}}`), 0o644))
+	env := Env{"CLAUDE_BRIDGE_HOME": home, "CLAUDE_CONFIG_DIR": config, "CODEX_HOME": filepath.Join(config, "no-codex"), "PATH": os.Getenv("PATH"),
+		"BRIDGE_TEST_MODE": "fake-claude", "BRIDGE_TEST_GLOBAL": global, "BRIDGE_TEST_SETTINGS": settingsFile}
+	var out strings.Builder
+	eq(t, Setup([]string{"--apply"}, env, &out), 0, out.String())
+	p := InstallPaths(home)
+	g, _ := readOrdered(global)
+	eq(t, CompactJSON(path(t, g, "mcpServers", "claude-bridge")), CompactJSON(McpEntry(p)), "claude mcp add failed: the entry is written directly")
+	got, _ := readOrdered(settingsFile)
+	eq(t, path(t, got, "theme"), "dark", "what a session wrote meanwhile stays")
+	eq(t, path(t, got, "hooks", "Stop", 0, "hooks", 0, "command"), HookCommand(p, "stop"))
+}
+
+func TestTheDoctorJudgesEachHookAsSetupWritesItAndNamesAnUnreadableSettingsFile(t *testing.T) {
+	home := filepath.Join(t.TempDir(), ".claude-bridge")
+	config := t.TempDir()
+	env := Env{"CLAUDE_BRIDGE_HOME": home, "CLAUDE_CONFIG_DIR": config, "CLAUDE_BRIDGE_NO_CLI": "1", "CODEX_HOME": filepath.Join(config, "no-codex")}
+	var out strings.Builder
+	eq(t, Setup([]string{"--apply"}, env, &out), 0, out.String())
+	match(t, Doctor(env), `OK +hook Stop\n`)
+	match(t, Doctor(env), `OK +hook PreToolUse\n`)
+	file := filepath.Join(config, "settings.json")
+	settings, err := readOrdered(file)
+	mustOK(t, err)
+	stop := path(t, settings, "hooks", "Stop", 0, "hooks", 0).(*OMap)
+	stop.Delete("asyncRewake") // the same command, but it would never wake the session
+	guard := path(t, settings, "hooks", "PreToolUse", 0).(*OMap)
+	guard.Set("matcher", "Bash")
+	mustOK(t, writeJSONLike(file, settings))
+	doctor := Doctor(env)
+	match(t, doctor, `FIX +hook Stop\n`)
+	match(t, doctor, `FIX +hook PreToolUse\n`)
+	match(t, doctor, `OK +hook SessionStart\n`)
+
+	mustOK(t, os.WriteFile(file, []byte(`{"hooks": `), 0o644))
+	doctor = Doctor(env)
+	match(t, doctor, `FIX +Claude's settings, with the bridge's hooks and permission: .*settings\.json`)
+	notMatch(t, doctor, `hook Stop`)
 }
 
 func TestFilesSavedWithAByteOrderMarkAreReadAndKeepIt(t *testing.T) {

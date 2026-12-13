@@ -392,6 +392,33 @@ func TestCodexHooksMarkTheTurnAndWakeLaterForAMessageThatCameTooSoon(t *testing.
 	eq(t, busy(), false, "a thread that ended is in no turn")
 }
 
+// The Codex a wake starts runs one turn and ends: the thread stays on the
+// bridge with its claims. Only the end of the user's own Codex closes it.
+func TestTheEndOfAWakesOwnCodexRunLeavesTheThreadOpen(t *testing.T) {
+	h := setupHooks(t)
+	defer h.s.Close()
+	main, _ := fakeRepoWithWorktree(t)
+	env := withEnv(h.env, "CODEX_HOME", t.TempDir())
+	type m = map[string]any
+	hook(t, "codex", codexInput("SessionStart", main, m{"source": "startup"}), env).wait(t)
+	row, _ := h.s.Session(codexThreadID)
+	_, err := h.s.Claim(row, []Resource{mustRes(t)(TaskResource("codex task"))}, "", 0, NowMS())
+	mustOK(t, err)
+	open := func() bool { r, _ := h.s.Session(codexThreadID); return r.ClosedAt == 0 }
+
+	hook(t, "codex", codexInput("SessionEnd", main, m{"reason": "exit"}), withEnv(env, codexWakeRunEnv, "1")).wait(t)
+	eq(t, open(), true, "a wake's own run ended")
+	putWake(t, h.s, codexWake{Pid: int64(os.Getpid()), Started: processStarted(int64(os.Getpid())), At: NowMS()})
+	hook(t, "codex", codexInput("SessionEnd", main, m{"reason": "exit"}), env).wait(t)
+	eq(t, open(), true, "a wake is running for the thread")
+	held, _ := h.s.ListClaims(NowMS())
+	eq(t, claimLabels(held), []string{"codex task"})
+
+	mustOK(t, h.s.SetMeta(codexWakeKey(codexThreadID), ""))
+	hook(t, "codex", codexInput("SessionEnd", main, m{"reason": "exit"}), env).wait(t)
+	eq(t, open(), false, "the user's own Codex ended")
+}
+
 func TestCodexsAppServerAnswerIsFoundPastNotificationsAndItsOwnRequests(t *testing.T) {
 	clientIn, serverOut := io.Pipe()
 	serverIn, clientOut := io.Pipe()

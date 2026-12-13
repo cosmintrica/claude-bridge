@@ -30,7 +30,7 @@ It pairs with [Claude Desktop Switcher](https://github.com/cosmintrica/claude-de
 | `send_message` | To one session (name or `[id]`) or to `all`. Messages wait until read, so a closed session gets them later. |
 | `read_messages` | Unread messages, marked read; `all=true` shows the history. |
 | `list_notes`, `read_note`, `write_note` | Shared notes: replace, append (stamped), delete, optional version check. |
-| `claim`, `release`, `list_claims` | Claim files, folders or tasks. The same file in any worktree of one repository is one claim. All or nothing. |
+| `claim`, `release`, `list_claims` | Claim files, folders or tasks. The same file in any worktree of one repository, or reached through a folder link (a project moved to another drive), is one claim. All or nothing. |
 | `handoff`, `list_handoffs`, `take_handoff`, `cancel_handoff` | Pass work to a session on any account: what is done and next, folder, branch, the path of the earlier conversation; claims move to the taker. Accounts no longer need copies of each other's sessions. |
 | `find_sessions`, `read_session` | Understand any session on this computer, any account, running or closed, from its conversation file: `overview` (asked, did, answered), `commands` (with the end of their output), `tests`, `files`, `images` (screenshots, returned as images), `messages`, or a word search. Texts come cut to a line; `full` shows them whole (long answers, prompts, whole scripts and their output), `max_chars` raises the answer's size, `limit` and `skip` page back. `files` also lists the files a session's commands changed (a file a command names whose last change came while it ran). Context Claude Code adds (e-mail, organization, instructions, system prompt, notes about images and limits) is skipped, sub-agents' reports and compactions are marked as such, and secret-looking text is masked. |
 
@@ -67,12 +67,12 @@ When Codex (OpenAI's coding agent, its app or its CLI) is on the computer, `setu
 
 ## Build
 
-Needs Go 1.27 or newer.
+Needs Go 1.27 or newer. `GOFIPS140=v1.0.0-c2097c7c` builds with Go's first frozen crypto module: later ones add a 32 MB block to every process, which Windows often keeps in memory. FIPS mode stays off (`go.mod`).
 
 ```
-go build -trimpath -ldflags "-s -w" -o dist/claude-bridge.exe ./cmd/claude-bridge                                     # Windows
-GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/claude-bridge-mac-arm64 ./cmd/claude-bridge    # Mac, Apple chips
-GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/claude-bridge-mac-intel ./cmd/claude-bridge    # Mac, Intel
+GOFIPS140=v1.0.0-c2097c7c go build -trimpath -ldflags "-s -w" -o dist/claude-bridge.exe ./cmd/claude-bridge                                     # Windows
+GOFIPS140=v1.0.0-c2097c7c GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/claude-bridge-mac-arm64 ./cmd/claude-bridge    # Mac, Apple chips
+GOFIPS140=v1.0.0-c2097c7c GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/claude-bridge-mac-intel ./cmd/claude-bridge    # Mac, Intel
 ```
 
 ## Install and update
@@ -83,7 +83,7 @@ dist/claude-bridge setup --apply          # install, or update to this program
 dist/claude-bridge setup remove --apply   # take it out of Claude's (and Codex's) settings
 ```
 
-`--apply` puts the program in `~/.claude-bridge/bin/`. A copy that running sessions still use cannot be overwritten on Windows, so it is first moved to `bin/old/` (removed by a later update once free). Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` (and Codex's `config.toml` and `hooks.json`) to `~/.claude-bridge/backups/` and points them at the program: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings, keeping the files' key order, indent and line endings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the program. Hook commands carry no quotes and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
+`--apply` puts the program in `~/.claude-bridge/bin/`. A copy that running sessions still use cannot be overwritten on Windows, so it is first moved to `bin/old/` (removed by a later update once free). Only the first time (or when they changed) it backs up `~/.claude.json` and `~/.claude/settings.json` (and Codex's `config.toml` and `hooks.json`) to `~/.claude-bridge/backups/` and points them at the program: the MCP server through `claude mcp add --scope user`, the hooks and the `mcp__claude-bridge` permission in the settings, keeping the files' key order, indent and line endings. Both files are shared by every account that uses `~/.claude`, so one install covers all windows. Updates change only the program. Hook commands carry no quotes (a path with a space is written in its short form) and end with `; exit $LASTEXITCODE`, so Git Bash, PowerShell and sh run them alike and keep the exit code.
 
 ### From the Node version
 

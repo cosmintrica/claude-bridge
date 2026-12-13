@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-const Version = "0.6.3"
+const Version = "0.6.4"
 
 var Instructions = strings.Join([]string{
 	"claude-bridge links the Claude Code sessions on this computer, across every Claude account (each Desktop window and the terminal).",
@@ -494,8 +494,8 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 				return nil, err
 			}
 			wake := true
-			if v, ok := a["wake"].(bool); ok && !v {
-				wake = false
+			if a["wake"] != nil {
+				wake = boolArg(a["wake"]) // also "false" written as text
 			}
 			var replyTo int64
 			if a["reply_to"] != nil {
@@ -614,11 +614,16 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			if a["note"] != nil {
 				note = jsString(a["note"])
 			}
-			minutes := toNumber(a["minutes"])
-			if math.IsNaN(minutes) {
-				minutes = 0
+			// Whole minutes, rounded up: 0.5 cut to 0 claimed for ever.
+			var minutes int64
+			if a["minutes"] != nil {
+				m := toNumber(a["minutes"])
+				if math.IsNaN(m) || m < 0 {
+					return nil, errs(`"minutes" is how long the claim lasts, a number above 0; leave it out for a claim that lasts until you release it.`)
+				}
+				minutes = int64(math.Ceil(m))
 			}
-			r, err := s.Claim(mine, items, note, int64(minutes), NowMS())
+			r, err := s.Claim(mine, items, note, minutes, NowMS())
 			if err != nil {
 				return nil, err
 			}
@@ -642,8 +647,8 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 				what = append(what, i.Label+kindSuffix(i.Kind))
 			}
 			until := "They stay yours until you release them or your session closes."
-			if truthy(a["minutes"]) {
-				until = "They free themselves in " + jsString(a["minutes"]) + " minutes."
+			if minutes > 0 {
+				until = fmt.Sprintf("They free themselves in %d minute%s.", minutes, plural(int(minutes)))
 			}
 			return "Claimed: " + strings.Join(what, ", ") + ". " + until, nil
 		}
@@ -656,6 +661,9 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			var resources []string
 			for _, i := range items {
 				resources = append(resources, i.Resource)
+				if i.Alias != "" {
+					resources = append(resources, i.Alias)
+				}
 			}
 			if !truthy(a["all"]) && len(resources) == 0 {
 				return nil, errs("Name files or tasks to release, or pass all=true.")
@@ -692,6 +700,9 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			mine, err := b.me()
 			if err != nil {
 				return nil, err
+			}
+			if jsTrim(jsString(a["next"])) == "" {
+				return nil, errs(`Write in "next" what the session that takes over does first.`)
 			}
 			git := GitState(b.Self.Cwd)
 			var parts []string
@@ -780,7 +791,7 @@ func (b *Bridge) handler(name string) func(a map[string]any) (any, error) {
 			if len(r.Conflicts) > 0 {
 				var held []string
 				for _, c := range r.Conflicts {
-					held = append(held, c.Item.Label+" by "+c.Claim.OwnerName+" ["+c.Claim.OwnerShort+"]")
+					held = append(held, c.Item.Label+" by "+orUnnamed(c.Claim.OwnerName)+" ["+c.Claim.OwnerShort+"]")
 				}
 				lines = append(lines, "Held by other sessions meanwhile (not claimed): "+strings.Join(held, "; ")+".")
 			}

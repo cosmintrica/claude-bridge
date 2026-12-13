@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -208,6 +209,28 @@ func TestStopANewerWaitReplacesTheOlderAMessageToEveryoneWakesNoOne(t *testing.T
 	second.wait(t)
 }
 
+// A restart of the session's tools (its MCP server) closes it and opens it again
+// within seconds: the wait goes on and messages still wake it. A real close ends it.
+func TestStopKeepsWaitingThroughAToolsRestartAndEndsAfterARealClose(t *testing.T) {
+	h := setupHooks(t)
+	defer h.s.Close()
+	waiter := hook(t, "stop", map[string]any{"session_id": "sid-b"}, h.env)
+	time.Sleep(1200 * time.Millisecond)
+	mustOK(t, h.s.CloseSession(h.b.Key, NowMS()))
+	time.Sleep(2500 * time.Millisecond)
+	eq(t, waiter.running(), true, "closed a moment ago: its tools may be restarting")
+	_, err := h.s.Send(h.a, h.b, "still there?", true, 0, NowMS())
+	mustOK(t, err)
+	eq(t, waiter.wait(t).code, 2, "a message still wakes it")
+
+	second := hook(t, "stop", map[string]any{"session_id": "sid-b"}, h.env)
+	time.Sleep(1200 * time.Millisecond)
+	mustOK(t, h.s.CloseSession(h.b.Key, NowMS()-ReopenMS-1000))
+	t0 := time.Now()
+	eq(t, second.wait(t).code, 0)
+	eq(t, time.Since(t0) < 5*time.Second, true, "a real close ends the wait")
+}
+
 // The 11-13 bug: CLAUDE_PID named a session that was gone, so the wait ended at
 // once and messages could not wake the session.
 func TestStopWaitsWithAClaudePidInheritedFromAnotherSession(t *testing.T) {
@@ -259,4 +282,62 @@ func TestAProgramThatGotADeadSessionsIDIsNotTakenForIt(t *testing.T) {
 	eq(t, readCodexWake(s, codexThreadID).running(NowMS()), true)
 	putWake(t, s, codexWake{Pid: me, Started: started - 60_000, At: NowMS()})
 	eq(t, readCodexWake(s, codexThreadID).running(NowMS()), false, "the waker is gone, and another program got its id")
+}
+
+// junction makes the kind of link a project moved to another drive leaves in
+// its old place (a symbolic link outside Windows).
+func junction(t *testing.T, link, target string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Skipf("mklink: %s", out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+}
+
+func TestAFileReachedThroughAJunctionIsOneClaim(t *testing.T) {
+	h := setupHooks(t)
+	defer h.s.Close()
+	main, wt := fakeRepoWithWorktree(t)
+	if real, ok := finalPath(main); ok {
+		main = real
+	}
+	moved := filepath.Join(t.TempDir(), "Moved Project")
+	junction(t, moved, main)
+	throughLink := mustRes(t)(PathResource("src/app.js", moved))
+	direct := mustRes(t)(PathResource("src/app.js", main))
+	eq(t, throughLink.Resource, direct.Resource)
+	eq(t, throughLink.Label, "repo/src/app.js")
+	eq(t, throughLink.Alias != "" && throughLink.Alias != direct.Resource, true, "the key older versions gave the path as written")
+	eq(t, direct.Alias, "")
+	eq(t, mustRes(t)(PathResource("src/new/file.js", moved)).Resource, mustRes(t)(PathResource("src/new/file.js", main)).Resource, "a file not made yet")
+	mustOK(t, os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+filepath.Join(moved, ".git", "worktrees", "wt1")+"\n"), 0o644))
+	eq(t, mustRes(t)(PathResource("src/app.js", wt)).Resource, direct.Resource, "a worktree made through the junction")
+
+	edit := func(cwd string) hookResult {
+		return hook(t, "guard", map[string]any{"session_id": "sid-b", "cwd": cwd, "tool_name": "Edit", "tool_input": map[string]any{"file_path": "src/app.js"}}, h.env).wait(t)
+	}
+	for _, c := range []struct {
+		claimed       Resource
+		editFrom, why string
+	}{
+		{direct, moved, "claimed in the folder, edited through the junction"},
+		{throughLink, main, "claimed through the junction, edited in the folder"},
+		{Resource{Resource: throughLink.Alias, Label: throughLink.Label, Kind: "file"}, moved, "an older version's claim on the path as written"},
+	} {
+		r, err := h.s.Claim(h.a, []Resource{c.claimed}, "", 0, NowMS())
+		mustOK(t, err)
+		eq(t, r.OK, true, c.why)
+		eq(t, hookOut(t, edit(c.editFrom))["permissionDecision"], "deny", c.why)
+		clash, err := h.s.Claim(h.b, []Resource{throughLink}, "", 0, NowMS())
+		mustOK(t, err)
+		eq(t, clash.OK, false, c.why)
+		_, err = h.s.Release(h.a, []string{throughLink.Resource, throughLink.Alias}, false, false)
+		mustOK(t, err)
+	}
+	eq(t, []any{edit(moved).stdout, edit(main).stdout}, []any{"", ""}, "released: both paths are free")
 }

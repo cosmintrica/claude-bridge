@@ -35,6 +35,7 @@ const (
 	// CodexWakeEnv: "off" keeps the bridge from waking Codex threads; a model
 	// name is the model their short turn uses.
 	CodexWakeEnv              = "CLAUDE_BRIDGE_CODEX_WAKE"
+	codexWakeRunEnv           = "CLAUDE_BRIDGE_CODEX_WAKE_RUN" // set in the Codex a wake starts
 	codexWakesPerHour         = 10
 	codexWakeTurnLimit        = 10 * time.Minute
 	codexWakePoll             = 5 * time.Second
@@ -643,7 +644,7 @@ func (c *codexCLI) Run(thread, cwd, model, effort, prompt string) error {
 	if fi, err := os.Stat(cwd); cwd != "" && err == nil && fi.IsDir() {
 		cmd.Dir = cwd
 	}
-	cmd.Env = codexEnv()
+	cmd.Env = append(codexEnv(), codexWakeRunEnv+"=1")
 	cmd.Stdin = strings.NewReader(prompt)
 	hideWindow(cmd)
 	if err := cmd.Start(); err != nil {
@@ -679,7 +680,7 @@ type appServer struct {
 func startAppServer(bin string) (*appServer, error) {
 	cmd := exec.Command(bin, "app-server")
 	cmd.Dir = homeDir()
-	cmd.Env = codexEnv()
+	cmd.Env = append(codexEnv(), codexWakeRunEnv+"=1")
 	hideWindow(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {

@@ -233,47 +233,52 @@ func Doctor(env Env) string {
 
 	global := globalConfigPath(env)
 	check(mcpMatches(currentMcp(global), McpEntry(p)), "MCP server \""+Name+"\" in "+global+" (user scope, every account)")
-	settings, _ := readOrdered(filepath.Join(ClaudeConfigDir(env), "settings.json"))
-	if settings == nil {
-		settings = NewOMap()
-	}
-	have, _ := getOMap(settings, "hooks")
-	want := BridgeHooks(p)
-	for _, event := range want.Keys() {
-		w, _ := want.Get(event)
-		hv, _ := w.(*OMap).Get("hooks")
-		cmdWant, _ := hv.([]any)[0].(*OMap).Get("command")
-		found := false
-		ev, _ := have.Get(event)
-		entries, _ := ev.([]any)
-		for _, e := range entries {
-			em, ok := e.(*OMap)
-			if !ok {
-				continue
-			}
-			lv, _ := em.Get("hooks")
-			list, _ := lv.([]any)
-			for _, h := range list {
-				if hm, ok := h.(*OMap); ok {
-					if c, _ := hm.Get("command"); c == cmdWant {
+	settings, err := readOrdered(filepath.Join(ClaudeConfigDir(env), "settings.json"))
+	if err != nil {
+		check(false, "Claude's settings, with the bridge's hooks and permission: "+err.Error())
+	} else {
+		// A hook counts as it is written, every field (Stop's asyncRewake wakes
+		// the session) and the matcher, as setup would write it.
+		have, _ := getOMap(settings, "hooks")
+		want := BridgeHooks(p)
+		for _, event := range want.Keys() {
+			w, _ := want.Get(event)
+			matcher, _ := w.(*OMap).Get("matcher")
+			hv, _ := w.(*OMap).Get("hooks")
+			item := hv.([]any)[0]
+			found := false
+			ev, _ := have.Get(event)
+			entries, _ := ev.([]any)
+			for _, e := range entries {
+				em, ok := e.(*OMap)
+				if !ok {
+					continue
+				}
+				if m, _ := em.Get("matcher"); m != matcher {
+					continue
+				}
+				lv, _ := em.Get("hooks")
+				list, _ := lv.([]any)
+				for _, h := range list {
+					if sameJSON(h, item) {
 						found = true
 					}
 				}
 			}
+			check(found, "hook "+event)
 		}
-		check(found, "hook "+event)
-	}
-	perms, _ := getOMap(settings, "permissions")
-	av, _ := perms.Get("allow")
-	allowed := false
-	if allow, ok := av.([]any); ok {
-		for _, x := range allow {
-			if x == Permission {
-				allowed = true
+		perms, _ := getOMap(settings, "permissions")
+		av, _ := perms.Get("allow")
+		allowed := false
+		if allow, ok := av.([]any); ok {
+			for _, x := range allow {
+				if x == Permission {
+					allowed = true
+				}
 			}
 		}
+		check(allowed, "permission "+Permission)
 	}
-	check(allowed, "permission "+Permission)
 	if codex, err := planCodex(env, p, true); err != nil {
 		check(false, "Codex settings: "+err.Error())
 	} else if codex.found {

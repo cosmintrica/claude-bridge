@@ -293,6 +293,85 @@ func TestClaimsEndWithACleanExitAndAfterTheirMinutes(t *testing.T) {
 	eq(t, claimLabels(listed), []string{})
 }
 
+func TestAPanicInsideATransactionLeavesNoTransactionOpen(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	func() {
+		defer func() { recover() }()
+		s.tx(func() error { panic("a bug in a tool") })
+	}()
+	mustOK(t, s.tx(func() error { return nil }))
+}
+
+// Arguments as models send them: minutes that are not whole, a wake written as
+// text, an empty "next".
+func TestToolArgumentsModelsGetWrongAreReadOrRefusedClearly(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	a := join(t, s, "local_a1", "Alpha", "alpha@", 0)
+	b := join(t, s, "local_b2", "Beta", "beta@", 0)
+	alpha := &Bridge{env: Env{}, Store: s, via: "mcp", Self: inputOf(a)}
+	text := func(r ToolResult) string { return r.Content[0]["text"].(string) }
+
+	match(t, text(alpha.Call("claim", map[string]any{"tasks": []string{"quick look"}, "minutes": 0.5})), `They free themselves in 1 minute\.$`)
+	mine, _ := s.ClaimsOf(a.Key, NowMS())
+	eq(t, len(mine), 1)
+	eq(t, mine[0].ExpiresAt > NowMS() && mine[0].ExpiresAt <= NowMS()+60_000, true, "a minute, not for ever")
+	for _, bad := range []any{-3, "abc"} {
+		r := alpha.Call("claim", map[string]any{"tasks": []string{"other"}, "minutes": bad})
+		eq(t, r.IsError, true)
+		match(t, text(r), `^"minutes" is how long`)
+	}
+	match(t, text(alpha.Call("claim", map[string]any{"tasks": []string{"long one"}, "minutes": "90"})), `in 90 minutes\.$`)
+
+	alpha.Call("send_message", map[string]any{"to": "b2", "text": "no need to wake", "wake": "false"})
+	eq(t, wakeIDs(t, s, b.Key, NowMS()), []int64{}, `wake "false" written as text`)
+	alpha.Call("send_message", map[string]any{"to": "b2", "text": "wake up"})
+	eq(t, len(wakeIDs(t, s, b.Key, NowMS())), 1)
+
+	r := alpha.Call("handoff", map[string]any{"title": "Work", "next": " "})
+	eq(t, r.IsError, true)
+	match(t, text(r), `^Write in "next"`)
+}
+
+// The session's tools (its MCP server) restarting close and reopen it within
+// seconds: it keeps its claims and its waiter. After a real close they end.
+func TestAQuickReconnectKeepsTheClaimsARealCloseEndsThem(t *testing.T) {
+	s := openTest(t, tempDB(t))
+	defer s.Close()
+	t0 := NowMS()
+	a := join(t, s, "local_a", "Alpha", "alpha@", t0)
+	b := join(t, s, "local_b", "Beta", "beta@", t0)
+	_, err := s.Claim(a, []Resource{mustRes(t)(TaskResource("deploy"))}, "", 0, t0)
+	mustOK(t, err)
+	mustOK(t, s.SetWaiter(a.Key, 4242))
+	mustOK(t, s.CloseSession(a.Key, t0))
+	held, _ := s.ListClaims(t0)
+	eq(t, claimLabels(held), []string{}, "closed: its claims stop counting at once")
+	w, _ := s.WaiterOf(a.Key)
+	eq(t, w, int64(4242), "its waiter keeps waiting")
+	_, err = s.UpsertSession(inputOf(a), t0+5_000)
+	mustOK(t, err)
+	held, _ = s.ListClaims(t0 + 5_000)
+	eq(t, claimLabels(held), []string{"deploy"}, "back within a minute: the same claims")
+
+	mustOK(t, s.CloseSession(a.Key, t0+10_000))
+	later := t0 + 10_000 + ReopenMS + 1
+	_, err = s.UpsertSession(inputOf(a), later)
+	mustOK(t, err)
+	mine, _ := s.ClaimsOf(a.Key, later)
+	eq(t, len(mine), 0, "back after a real close: they ended")
+
+	_, err = s.Claim(b, []Resource{mustRes(t)(TaskResource("migrations"))}, "", 0, t0)
+	mustOK(t, err)
+	mustOK(t, s.CloseSession(b.Key, t0))
+	tidied, err := s.Tidy(t0 + ReopenMS + 1)
+	mustOK(t, err)
+	eq(t, tidied, true)
+	mine, _ = s.ClaimsOf(b.Key, t0)
+	eq(t, len(mine), 0, "the housekeeping ends those of sessions that never came back")
+}
+
 func TestTheSameFileInTwoWorktreesIsOneClaim(t *testing.T) {
 	main, wt := fakeRepoWithWorktree(t)
 	inMain := mustRes(t)(PathResource("src/app.js", main))
