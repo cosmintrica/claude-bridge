@@ -5,9 +5,11 @@ package bridge
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -433,4 +435,56 @@ func TestTheCodexEntryComesOutAsItWentInAndKeepsWhatCodexWrote(t *testing.T) {
 	}
 	_, err = WithCodexEntry("[mcp_servers]\nother = { command = \"x\" }\n", p)
 	mustOK(t, err)
+}
+
+// fileURL is a folder as Codex names a command's folder.
+func fileURL(dir string) string {
+	p := filepath.ToSlash(dir)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return (&url.URL{Scheme: "file", Path: p}).String()
+}
+
+func TestACodexPromptShowsTheUsersWordsAndFilesAndTheBridgesHookTextsAreMessages(t *testing.T) {
+	home, work := t.TempDir(), t.TempDir()
+	day := filepath.Join(home, "sessions", "2026", "12", "13")
+	mustOK(t, os.MkdirAll(day, 0o755))
+	base := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Second)
+	at := func(s int) string { return base.Add(time.Duration(s) * time.Second).Format(time.RFC3339Nano) }
+	written := filepath.Join(work, "terrain.py")
+	mustOK(t, os.WriteFile(written, []byte("x"), 0o644))
+	changedAt := base.Add(9 * time.Second) // while the command ran, 7.5 to 10 s
+	mustOK(t, os.Chtimes(written, changedAt, changedAt))
+	shot := filepath.Join(work, "codex-clipboard-1.png")
+	type m = map[string]any
+	item := func(s int, it m) m {
+		return m{"timestamp": at(s), "type": "event_msg", "payload": m{"type": "item_completed", "item": it}}
+	}
+	file := filepath.Join(day, "rollout-2026-12-13T10-00-00-"+codexThreadID+".jsonl")
+	writeLines(t, file, []any{
+		m{"timestamp": at(0), "type": "session_meta", "payload": m{"id": codexThreadID, "cwd": work}},
+		item(1, m{"type": "UserMessage", "id": "u1", "content": []any{
+			m{"type": "text", "text": "\n# Files mentioned by the user:\n\n## codex-clipboard-1.png: " + filepath.ToSlash(shot) + "\n\n## My request:\nWhy is the sea brown?\n"},
+			m{"type": "local_image", "path": shot}}}),
+		item(10, m{"type": "CommandExecution", "id": "c1", "command": []any{"pwsh.exe", "-Command", "@'\np=Path(\"terrain.py\")\np.write_text(s,'utf-8')\n'@ | python -"},
+			"cwd": fileURL(work), "duration": m{"secs": 2, "nanos": 500_000_000}, "aggregated_output": "", "exit_code": 0, "status": "completed"}),
+		item(11, m{"type": "HookPrompt", "id": "h1", "fragments": []any{m{"text": "claude-bridge: 1 new message for you from other sessions: #7 from Alpha: Is it done?", "hookRunId": "stop:1"}}}),
+		item(12, m{"type": "AgentMessage", "id": "a1", "content": []any{m{"type": "Text", "text": "The sea is blue again."}}}),
+	})
+	// A sub-agent it started changed a file with apply_patch, in a conversation of its own.
+	writeLines(t, filepath.Join(day, "rollout-2026-12-13T10-00-03-"+codexSubID+".jsonl"), []any{
+		m{"timestamp": at(3), "type": "session_meta", "payload": m{"id": codexSubID, "session_id": codexThreadID, "parent_thread_id": codexThreadID,
+			"agent_nickname": "Lorentz", "cwd": work, "source": m{"subagent": m{"thread_spawn": m{"parent_thread_id": codexThreadID}}}}},
+		item(5, m{"type": "FileChange", "id": "f1", "status": "completed", "changes": m{filepath.Join(work, "world.py"): m{"type": "update"}}}),
+	})
+
+	overview := digest(t, file, DigestOptions{}).Text
+	match(t, overview, `User: Why is the sea brown\? \[attached: `+regexp.QuoteMeta(filepath.ToSlash(shot))+`\]\n`)
+	notMatch(t, overview, `Files mentioned`)
+	eq(t, strings.Count(overview, "User:"), 1, "the hook's text does not start a turn")
+	match(t, overview, `did: PowerShell\n.*\$ @'.*\n\d\d:\d\d Codex: The sea is blue again\.`)
+	match(t, digest(t, file, DigestOptions{What: "messages"}).Text, `\d\d:\d\d claude-bridge: 1 new message for you from other sessions: #7 from Alpha: Is it done\?`)
+	match(t, digest(t, file, DigestOptions{What: "files"}).Text, `With the work of its 1 sub-agent \(names in brackets\)\.\n\nChanged \(1\):\n\S*\s?\d\d:\d\d `+
+		regexp.QuoteMeta(filepath.Join(work, "world.py"))+` \[sub-agent Lorentz\]\n\nChanged by commands \(1; .*\):\n\S*\s?\d\d:\d\d `+regexp.QuoteMeta(written)+`\n`)
 }

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +27,8 @@ import (
 
 const (
 	mb          = 1024 * 1024
-	maxText       = 15_000    // characters per answer
+	maxText       = 15_000    // characters per answer, unless max_chars says otherwise
+	maxCharsTop   = 60_000    // the most max_chars allows
 	maxImageChars = 3_000_000 // base64 characters per screenshot
 	minShotChars  = 20_000    // smaller images are crops or icons
 )
@@ -172,6 +174,14 @@ func oneLine(v any, n int) string {
 	return t
 }
 
+// clip is a text in one line cut at n characters or, when full, whole with its lines.
+func clip(v any, n int, full bool) string {
+	if full {
+		return Mask(jsTrim(jsString(v)))
+	}
+	return oneLine(v, n)
+}
+
 var reLineBreak = regexp.MustCompile(`\r?\n`)
 
 func lastLines(s string, n int, width int) []string {
@@ -270,8 +280,8 @@ func blockText(content any) string {
 type shot struct{ Data, MediaType string }
 
 type event struct {
-	Kind    string // prompt, peer, wake, notice, result, reply, call
-	At      int64
+	Kind    string // prompt, peer, wake, notice, bridge (a hook's text from the bridge), result, reply, call
+	At      int64  // for a call: when it started; its result's At is when it ended
 	ID      string
 	Name    string
 	Input   jobj
@@ -279,6 +289,7 @@ type event struct {
 	IsError bool
 	Text    string
 	From    string
+	Cwd     string // for a call: the folder it ran in, when known
 	Images  []shot
 	Result  *event
 }
@@ -457,7 +468,7 @@ func readEvents(file string, want int64) ([]*event, convInfo, error) {
 					if input == nil {
 						input = jobj{}
 					}
-					ev := &event{Kind: "call", At: at, ID: jsString(b["id"]), Name: jsString(b["name"]), Input: input}
+					ev := &event{Kind: "call", At: at, ID: jsString(b["id"]), Name: jsString(b["name"]), Input: input, Cwd: jsString(e["cwd"])}
 					if i < len(raw.Message.Content) {
 						ev.RawIn = raw.Message.Content[i].Input
 					}
@@ -480,8 +491,9 @@ func inputJSON(c *event) string {
 	return jsonText(c.Input)
 }
 
-// describeCall is one line for a tool call: the command, the file, the page, the message.
-func describeCall(c *event) string {
+// describeCall is one line for a tool call: the command, the file, the page,
+// the message; when full, a command's whole script and a message's whole text.
+func describeCall(c *event, full bool) string {
 	i := c.Input
 	if i == nil {
 		i = jobj{}
@@ -489,7 +501,7 @@ func describeCall(c *event) string {
 	short := strings.TrimPrefix(c.Name, "mcp__")
 	switch {
 	case shellTools[c.Name]:
-		s := "$ " + oneLine(i["command"], 220)
+		s := "$ " + clip(i["command"], 220, full)
 		if truthy(i["description"]) {
 			s += "   (" + oneLine(i["description"], 80) + ")"
 		}
@@ -503,7 +515,7 @@ func describeCall(c *event) string {
 		}
 		return s
 	case c.Name == "SendMessage":
-		return "SendMessage to " + oneLine(i["to"], 60) + ": " + oneLine(i["message"], 140)
+		return "SendMessage to " + oneLine(i["to"], 60) + ": " + clip(i["message"], 140, full)
 	case c.Name == "Agent" || c.Name == "Task":
 		return c.Name + ": " + oneLine(firstTruthy(i["description"], i["prompt"]), 140)
 	case strings.Contains(c.Name, "navigate"):
@@ -514,6 +526,9 @@ func describeCall(c *event) string {
 			action = jsString(i["action"])
 		}
 		return jsTrim(short + " " + action + " " + oneLine(firstTruthy(i["text"], i["coordinate"], ""), 60))
+	}
+	if full {
+		return short + " " + Mask(inputJSON(c))
 	}
 	return short + " " + oneLine(inputJSON(c), 140)
 }
@@ -556,16 +571,18 @@ func turns(events []*event) []*turn {
 	return out
 }
 
-func startLine(ev *event) string {
+func startLine(ev *event, full bool) string {
 	switch ev.Kind {
 	case "prompt":
-		return clock(ev.At) + " User: " + oneLine(ev.Text, 400)
+		return clock(ev.At) + " User: " + clip(ev.Text, 400, full)
 	case "peer":
-		return clock(ev.At) + " Message from session \"" + ev.From + "\": " + oneLine(ev.Text, 400)
+		return clock(ev.At) + " Message from session \"" + ev.From + "\": " + clip(ev.Text, 400, full)
 	case "wake":
-		return clock(ev.At) + " Woken by claude-bridge: " + oneLine(ev.Text, 300)
+		return clock(ev.At) + " Woken by claude-bridge: " + clip(ev.Text, 300, full)
+	case "bridge":
+		return clock(ev.At) + " " + clip(ev.Text, 300, full) // the text starts with "claude-bridge:"
 	}
-	return clock(ev.At) + " Notice: " + oneLine(ev.Text, 200)
+	return clock(ev.At) + " Notice: " + clip(ev.Text, 200, full)
 }
 
 func countBy(list []string) string {
@@ -619,13 +636,15 @@ func indent(lines []string) []string {
 
 var reBridgeMessaging = regexp.MustCompile(`claude-bridge__(send_message|read_messages|handoff|take_handoff)`)
 
-var views = map[string]func(events []*event, limit int) []string{
-	"overview": func(events []*event, limit int) []string {
+// views turn the events into items, oldest first, at most limit of the newest;
+// full shows texts whole instead of cut to a line.
+var views = map[string]func(events []*event, limit int, full bool) []string{
+	"overview": func(events []*event, limit int, full bool) []string {
 		var items []string
 		for _, t := range lastN(turns(events), limit) {
 			var lines []string
 			if t.start != nil {
-				lines = append(lines, startLine(t.start))
+				lines = append(lines, startLine(t.start, full))
 			}
 			if len(t.calls) > 0 {
 				var names []string
@@ -645,18 +664,18 @@ var views = map[string]func(events []*event, limit int) []string{
 				}
 				lines = append(lines, did)
 				for _, c := range lastN(shell, 3) {
-					lines = append(lines, "      "+describeCall(c)+failedMark(c))
+					lines = append(lines, "      "+describeCall(c, false)+failedMark(c))
 				}
 			}
 			if len(t.replies) > 0 {
 				last := t.replies[len(t.replies)-1]
-				lines = append(lines, clock(last.At)+" "+firstNonEmpty(last.From, "Claude")+": "+oneLine(last.Text, 700))
+				lines = append(lines, clock(last.At)+" "+firstNonEmpty(last.From, "Claude")+": "+clip(last.Text, 700, full))
 			}
 			items = append(items, strings.Join(lines, "\n"))
 		}
 		return items
 	},
-	"commands": func(events []*event, limit int) []string {
+	"commands": func(events []*event, limit int, full bool) []string {
 		var shell []*event
 		for _, e := range events {
 			if e.Kind == "call" && shellTools[e.Name] {
@@ -665,12 +684,12 @@ var views = map[string]func(events []*event, limit int) []string{
 		}
 		var items []string
 		for _, c := range lastN(shell, limit) {
-			lines := append([]string{clock(c.At) + " " + describeCall(c) + failedMark(c)}, indent(lastLines(resultText(c), 6, 300))...)
+			lines := append([]string{clock(c.At) + " " + describeCall(c, full) + failedMark(c)}, indent(lastLines(resultText(c), 6, 300))...)
 			items = append(items, strings.Join(lines, "\n"))
 		}
 		return items
 	},
-	"tests": func(events []*event, limit int) []string {
+	"tests": func(events []*event, limit int, full bool) []string {
 		var runs []*event
 		for _, e := range events {
 			if e.Kind == "call" && shellTools[e.Name] && reTestCommand.MatchString(jsString(e.Input["command"])) {
@@ -689,83 +708,190 @@ var views = map[string]func(events []*event, limit int) []string{
 			if len(hits) == 0 {
 				hits = lastLines(resultText(c), 4, 300)
 			}
-			lines := append([]string{clock(c.At) + " " + describeCall(c) + failedMark(c)}, indent(hits)...)
+			lines := append([]string{clock(c.At) + " " + describeCall(c, full) + failedMark(c)}, indent(hits)...)
 			items = append(items, strings.Join(lines, "\n"))
 		}
 		return items
 	},
-	"files": func(events []*event, limit int) []string {
-		type use struct {
-			file string
-			n    int
-			at   int64
-		}
-		changed, read := []*use{}, []*use{}
-		index := map[string]*use{}
-		for _, e := range events {
-			if e.Kind != "call" {
-				continue
-			}
-			f := jsString(firstTruthy(e.Input["file_path"], e.Input["notebook_path"]))
-			if f == "" {
-				continue
-			}
-			var list *[]*use
-			key := ""
-			if editTools[e.Name] {
-				list, key = &changed, "c\x00"+f
-			} else if e.Name == "Read" {
-				list, key = &read, "r\x00"+f
-			} else {
-				continue
-			}
-			if u := index[key]; u != nil {
-				u.n++
-				u.at = e.At
-			} else {
-				u := &use{file: f, n: 1, at: e.At}
-				index[key] = u
-				*list = append(*list, u)
-			}
-		}
-		show := func(list []*use) []string {
-			sorted := append([]*use(nil), list...)
-			sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].at > sorted[j].at })
-			var out []string
-			for i, u := range sorted {
-				if i == limit {
-					break
-				}
-				times := ""
-				if u.n > 1 {
-					times = fmt.Sprintf(" (%d times)", u.n)
-				}
-				out = append(out, clock(u.at)+" "+u.file+times)
-			}
-			return out
-		}
-		items := []string{fmt.Sprintf("Changed (%d):", len(changed))}
-		items = append(items, show(changed)...)
-		items = append(items, "", fmt.Sprintf("Read (%d):", len(read)))
-		return append(items, show(read)...)
-	},
-	"messages": func(events []*event, limit int) []string {
+	"messages": func(events []*event, limit int, full bool) []string {
 		var picked []*event
 		for _, e := range events {
-			if e.Kind == "peer" || e.Kind == "wake" || (e.Kind == "call" && (e.Name == "SendMessage" || reBridgeMessaging.MatchString(e.Name))) {
+			if e.Kind == "peer" || e.Kind == "wake" || e.Kind == "bridge" || (e.Kind == "call" && (e.Name == "SendMessage" || reBridgeMessaging.MatchString(e.Name))) {
 				picked = append(picked, e)
 			}
 		}
 		var items []string
 		for _, e := range lastN(picked, limit) {
 			if e.Kind == "call" {
-				items = append(items, clock(e.At)+" sent: "+describeCall(e))
+				items = append(items, clock(e.At)+" sent: "+describeCall(e, full))
 			} else {
-				items = append(items, startLine(e))
+				items = append(items, startLine(e, full))
 			}
 		}
 		return items
 	},
+}
+
+// ---- files ----
+
+var (
+	reQuoted   = regexp.MustCompile(`"([^"\r\n]{1,300})"|'([^'\r\n]{1,300})'`)
+	reFileExt  = regexp.MustCompile(`\.[A-Za-z0-9]{1,10}$`)
+	reMSYSPath = regexp.MustCompile(`^/([A-Za-z])(/|$)`)
+)
+
+// commandPaths is the file names a script mentions: quoted, or words with an extension.
+func commandPaths(script string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] || strings.Contains(s, "://") || !reFileExt.MatchString(s) {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, m := range reQuoted.FindAllStringSubmatch(script, -1) {
+		add(m[1] + m[2])
+	}
+	for _, w := range strings.FieldsFunc(script, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("\"'`;|&<>(),=[]{}", r)
+	}) {
+		add(w)
+	}
+	return out
+}
+
+// commandFile is where a path a command names points, from the folder it ran in.
+func commandFile(p, cwd string) string {
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		return filepath.Join(homeDir(), p[2:])
+	}
+	if runtime.GOOS == "windows" {
+		if m := reMSYSPath.FindStringSubmatch(p); m != nil { // Git Bash's /c/Users/...
+			p = strings.ToUpper(m[1]) + ":/" + p[len(m[0]):]
+		}
+	}
+	if !filepath.IsAbs(p) && cwd == "" {
+		return ""
+	}
+	return resolvePath(cwd, p)
+}
+
+// commandWrites is the files a session's commands changed, as far as the
+// files tell: a file a command names whose last change came while it ran
+// (a script's writes, a copy, a build). A file changed again later, by
+// anyone, shows only at that later change.
+func commandWrites(events []*event, cwd string) map[string]*event {
+	mtimes := map[string]int64{} // file -> its last change; 0: not a file
+	mtime := func(file string) int64 {
+		if t, ok := mtimes[file]; ok {
+			return t
+		}
+		var t int64
+		if st, err := os.Stat(file); err == nil && st.Mode().IsRegular() {
+			t = st.ModTime().UnixMilli()
+		}
+		mtimes[file] = t
+		return t
+	}
+	const slack = 2000 // file times and log times are a moment apart
+	found := map[string]*event{}
+	for _, c := range events {
+		if c.Kind != "call" || !shellTools[c.Name] || c.Result == nil || c.Result.At < c.At {
+			continue
+		}
+		for _, p := range commandPaths(jsString(c.Input["command"])) {
+			file := commandFile(p, firstNonEmpty(c.Cwd, cwd))
+			if file == "" {
+				continue
+			}
+			if t := mtime(file); t != 0 && t >= c.At-slack && t <= c.Result.At+slack {
+				found[file] = c
+			}
+		}
+	}
+	return found
+}
+
+// filesView is the files a session changed (with its edit tools, then the ones
+// its commands changed) and read, the latest first; skip pages back in each list.
+// older: a list has more.
+func filesView(events []*event, cwd string, limit, skip int) (lines []string, older bool) {
+	type use struct {
+		file string
+		n    int
+		at   int64
+		by   string // a sub-agent's work: its name
+	}
+	changed, read := []*use{}, []*use{}
+	index := map[string]*use{}
+	for _, e := range events {
+		if e.Kind != "call" {
+			continue
+		}
+		f := jsString(firstTruthy(e.Input["file_path"], e.Input["notebook_path"]))
+		if f == "" {
+			continue
+		}
+		var list *[]*use
+		key := ""
+		if editTools[e.Name] {
+			list, key = &changed, "c\x00"+normPath(f)
+		} else if e.Name == "Read" {
+			list, key = &read, "r\x00"+normPath(f)
+		} else {
+			continue
+		}
+		if u := index[key]; u != nil {
+			u.n++
+			if e.At >= u.at {
+				u.at, u.by = e.At, e.From
+			}
+		} else {
+			u := &use{file: f, n: 1, at: e.At, by: e.From}
+			index[key] = u
+			*list = append(*list, u)
+		}
+	}
+	var byCommand []*use
+	for file, c := range commandWrites(events, cwd) {
+		if index["c\x00"+normPath(file)] == nil {
+			byCommand = append(byCommand, &use{file: file, n: 1, at: c.At, by: c.From})
+		}
+	}
+	show := func(list []*use) []string {
+		sorted := append([]*use(nil), list...)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			if sorted[i].at != sorted[j].at {
+				return sorted[i].at > sorted[j].at
+			}
+			return sorted[i].file < sorted[j].file
+		})
+		if len(sorted) > skip+limit {
+			older = true
+		}
+		var out []string
+		for _, u := range sorted[min(skip, len(sorted)):min(skip+limit, len(sorted))] {
+			times := ""
+			if u.n > 1 {
+				times = fmt.Sprintf(" (%d times)", u.n)
+			}
+			if u.by != "" {
+				times += " [" + u.by + "]"
+			}
+			out = append(out, clock(u.at)+" "+u.file+times)
+		}
+		return out
+	}
+	lines = append([]string{fmt.Sprintf("Changed (%d):", len(changed))}, show(changed)...)
+	if len(byCommand) > 0 {
+		lines = append(lines, "", fmt.Sprintf("Changed by commands (%d; named in a command and last changed while it ran):", len(byCommand)))
+		lines = append(lines, show(byCommand)...)
+	}
+	lines = append(lines, "", fmt.Sprintf("Read (%d):", len(read)))
+	return append(lines, show(read)...), older
 }
 
 func lowerRunes(rs []rune) []rune {
@@ -792,21 +918,19 @@ func indexRunes(hay, needle []rune) int {
 	return -1
 }
 
-func searchView(events []*event, query string, limit int) []string {
+func searchView(events []*event, query string, limit int, full bool) []string {
 	q := lowerRunes([]rune(query))
 	var hits []string
 	for _, e := range events {
 		text := e.Text
 		if e.Kind == "call" {
-			text = describeCall(e)
+			text = describeCall(e, true)
 		}
 		t := []rune(text)
 		i := indexRunes(lowerRunes(t), q)
 		if i < 0 {
 			continue
 		}
-		from := max(0, i-120)
-		to := min(len(t), i+len(q)+200)
 		label := e.Kind
 		switch e.Kind {
 		case "call":
@@ -818,6 +942,12 @@ func searchView(events []*event, query string, limit int) []string {
 		case "prompt":
 			label = "User"
 		}
+		if full {
+			hits = append(hits, clock(e.At)+" "+label+": "+clip(text, 0, true))
+			continue
+		}
+		from := max(0, i-120)
+		to := min(len(t), i+len(q)+200)
 		hits = append(hits, clock(e.At)+" "+label+": …"+oneLine(string(t[from:to]), 360)+"…")
 	}
 	return lastN(hits, limit)
@@ -828,6 +958,8 @@ func searchView(events []*event, query string, limit int) []string {
 type DigestOptions struct {
 	What, Query, Account string
 	Limit, Skip, Images  int
+	Full                 bool // texts whole, not cut to a line
+	MaxChars             int  // the most characters in the answer; 0: maxText
 }
 
 type DigestImage struct{ Caption, Data, MimeType string }
@@ -835,6 +967,27 @@ type DigestImage struct{ Caption, Data, MimeType string }
 type Digest struct {
 	Text   string
 	Images []DigestImage
+}
+
+// fit keeps the newest items that fit in max characters; when the newest does
+// not fit alone, it keeps its start and says how much it cut.
+func fit(items []string, sep string, max int) (kept []string, cut int) {
+	total, i := 0, len(items)
+	for ; i > 0; i-- {
+		n := jsLen(items[i-1])
+		if i < len(items) {
+			n += jsLen(sep)
+		}
+		if total+n > max {
+			break
+		}
+		total += n
+	}
+	if i == len(items) && len(items) > 0 {
+		last := items[len(items)-1]
+		return []string{jsSlice(last, max) + "…"}, jsLen(last) - max
+	}
+	return items[i:], 0
 }
 
 // SessionDigest is the answer for read_session: text, plus screenshots when asked for.
@@ -848,16 +1001,22 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	if o.Images == 0 {
 		o.Images = 2
 	}
+	if o.MaxChars <= 0 {
+		o.MaxChars = maxText
+	}
 	want := o.What
 	if o.Query != "" {
 		want = "search"
 	}
-	if views[want] == nil && want != "search" && want != "images" {
+	if views[want] == nil && want != "search" && want != "images" && want != "files" {
 		return Digest{}, errors.New("Unknown \"what\": " + o.What + ". Use overview, commands, tests, files, images, messages, or a query.")
 	}
 	size := int64(8 * mb)
-	if want == "images" {
+	switch want {
+	case "images":
 		size = 24 * mb
+	case "files":
+		size = 128 * mb // the whole conversation: files add up
 	}
 	read, kind := readEvents, "Session"
 	if isCodexRollout(file) {
@@ -866,21 +1025,18 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 	var events []*event
 	var info convInfo
 	var items []string
+	wanted := o.Limit + o.Skip // and one more, to know whether there are older ones
 	for {
 		var err error
 		if events, info, err = read(file, size); err != nil {
 			return Digest{}, err
 		}
-		enough := false
+		enough := true
 		switch want {
 		case "search":
-			items = searchView(events, o.Query, o.Limit+o.Skip)
+			items = searchView(events, o.Query, wanted+1, o.Full)
+			enough = len(items) > wanted
 		case "images":
-			items = nil
-		default:
-			items = views[want](events, o.Limit+o.Skip)
-		}
-		if want == "images" {
 			withImages := 0
 			for _, e := range events {
 				if len(e.Images) > 0 {
@@ -888,8 +1044,10 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 				}
 			}
 			enough = withImages >= o.Images+o.Skip
-		} else {
-			enough = len(items) >= o.Limit+o.Skip
+		case "files":
+		default:
+			items = views[want](events, wanted+1, o.Full)
+			enough = len(items) > wanted
 		}
 		if enough || info.Read >= info.Size || size >= 128*mb {
 			break
@@ -974,23 +1132,62 @@ func SessionDigest(file string, o DigestOptions) (Digest, error) {
 		}
 		return Digest{Text: strings.Join(append(head, tail), "\n"), Images: out}, nil
 	}
-	shown := items[:max(0, len(items)-o.Skip)]
+	if want == "files" {
+		var subs []string
+		if isCodexRollout(file) {
+			subs = codexSubAgents(file)
+		}
+		all := events
+		for _, sub := range subs {
+			more, _, err := readCodexEvents(sub, size)
+			if err != nil {
+				continue
+			}
+			head, _ := codexHead(sub)
+			for _, e := range more {
+				e.From = "sub-agent " + firstNonEmpty(head.Nick, codexShort(head.ID))
+			}
+			all = append(all, more...)
+		}
+		lines, older := filesView(all, info.Cwd, o.Limit, o.Skip)
+		if len(subs) > 0 {
+			lines = append([]string{fmt.Sprintf("With the work of its %d sub-agent%s (names in brackets).", len(subs), plural(len(subs))), ""}, lines...)
+		}
+		body := strings.Join(lines, "\n")
+		if jsLen(body) > o.MaxChars {
+			body = jsSlice(body, o.MaxChars) + "…"
+		}
+		if older {
+			body += fmt.Sprintf("\n\n(Older: skip=%d.)", o.Skip+o.Limit)
+		}
+		return Digest{Text: strings.Join(head, "\n") + body}, nil
+	}
+	older := len(items) > wanted
+	items = lastN(items, wanted)
+	page := items[:max(0, len(items)-o.Skip)]
+	shown, cut := fit(page, "\n\n", o.MaxChars)
 	body := "Nothing of that kind in the part read."
 	if len(shown) > 0 {
-		sep := "\n\n"
-		if want == "files" {
-			sep = "\n"
+		body = strings.Join(shown, "\n\n")
+	}
+	var notes []string
+	if cut > 0 {
+		note := fmt.Sprintf("The last item is cut: %d more characters", cut)
+		if o.MaxChars < maxCharsTop {
+			note += fmt.Sprintf("; max_chars (up to %d) shows more", maxCharsTop)
 		}
-		body = strings.Join(shown, sep)
+		notes = append(notes, note+".")
 	}
-	if jsLen(body) > maxText {
-		body = "…" + jsSliceEnd(body, maxText)
+	if older || len(shown) < len(page) {
+		notes = append(notes, fmt.Sprintf("Older: skip=%d.", o.Skip+len(shown)))
 	}
-	more := ""
-	if len(items) > len(shown) || info.Read < info.Size {
-		more = fmt.Sprintf("\n\n(Older: skip=%d.)", o.Skip+len(shown))
+	if !o.Full && strings.Contains(body, "…") {
+		notes = append(notes, "full=true shows texts whole.")
 	}
-	return Digest{Text: strings.Join(head, "\n") + body + more}, nil
+	if len(notes) > 0 {
+		body += "\n\n(" + strings.Join(notes, " ") + ")"
+	}
+	return Digest{Text: strings.Join(head, "\n") + body}, nil
 }
 
 // ---- finding conversations ----

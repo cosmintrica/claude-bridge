@@ -16,9 +16,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -356,7 +358,8 @@ func codexThreadName(env Env, id string) string {
 
 type codexMeta struct {
 	ID, Cwd, Branch string
-	Sub             bool // a sub-agent's thread
+	Sub             bool   // a sub-agent's thread
+	Parent, Nick    string // a sub-agent's: the thread that started it, its name
 }
 
 var codexHeads sync.Map // file -> codexMeta; a file's first line never changes
@@ -382,6 +385,7 @@ func codexHead(file string) (codexMeta, bool) {
 			ID     string          `json:"id"`
 			Cwd    string          `json:"cwd"`
 			Parent string          `json:"parent_thread_id"`
+			Nick   string          `json:"agent_nickname"`
 			Source json.RawMessage `json:"source"`
 			Git    struct {
 				Branch string `json:"branch"`
@@ -393,7 +397,8 @@ func codexHead(file string) (codexMeta, bool) {
 	}
 	var source map[string]json.RawMessage
 	sub := e.Payload.Parent != "" || (json.Unmarshal(e.Payload.Source, &source) == nil && source["subagent"] != nil)
-	m := codexMeta{ID: strings.ToLower(e.Payload.ID), Cwd: e.Payload.Cwd, Branch: e.Payload.Git.Branch, Sub: sub}
+	m := codexMeta{ID: strings.ToLower(e.Payload.ID), Cwd: e.Payload.Cwd, Branch: e.Payload.Git.Branch, Sub: sub,
+		Parent: strings.ToLower(e.Payload.Parent), Nick: e.Payload.Nick}
 	codexHeads.Store(file, m)
 	return m, true
 }
@@ -431,6 +436,31 @@ func codexConversations(env Env, since int64) []Conversation {
 	return found
 }
 
+// codexSubAgents is the conversations of the sub-agents a thread started, and
+// of theirs. A sub-agent's file starts the day its parent's does or later.
+func codexSubAgents(file string) []string {
+	head, ok := codexHead(file)
+	if !ok || head.ID == "" {
+		return nil
+	}
+	day := filepath.Dir(file)
+	root := filepath.Dir(filepath.Dir(filepath.Dir(day)))
+	all, _ := filepath.Glob(filepath.Join(root, "*", "*", "*", "rollout-*.jsonl"))
+	sort.Strings(all) // by day, then by the time in the name: parents first
+	parents := map[string]bool{head.ID: true}
+	var out []string
+	for _, f := range all {
+		if f == file || filepath.Dir(f) < day {
+			continue
+		}
+		if h, ok := codexHead(f); ok && h.Parent != "" && parents[h.Parent] {
+			parents[h.ID] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func findCodexRollout(env Env, id string) string {
 	if !reUUID.MatchString(id) {
 		return ""
@@ -454,12 +484,16 @@ func codexInfo(c Conversation) Conversation {
 type codexText struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+	Path string `json:"path"` // a local_image's file
 }
 
 type codexItem struct {
 	Type             string          `json:"type"`
 	Content          []codexText     `json:"content"`
+	Fragments        []codexText     `json:"fragments"` // a HookPrompt's texts
 	Command          json.RawMessage `json:"command"`
+	Cwd              string          `json:"cwd"` // a file:// URL or a path
+	Duration         json.RawMessage `json:"duration"`
 	AggregatedOutput string          `json:"aggregated_output"`
 	ExitCode         *int64          `json:"exit_code"`
 	Status           string          `json:"status"`
@@ -508,6 +542,76 @@ func codexCommand(raw json.RawMessage) (string, string) {
 	return name, strings.Join(list, " ")
 }
 
+var (
+	reCodexRequest = regexp.MustCompile(`(?m)^## My request(?: for Codex)?:[ \t\r]*$`)
+	reCodexMention = regexp.MustCompile(`(?m)^## (.+?): (.+?)[ \t\r]*$`)
+)
+
+// codexPrompt is the user's own words in a Codex prompt, then the files they
+// attached. Codex writes the files the user mentioned (and, from an editor,
+// the open ones) first, under "# Files mentioned by the user:" or "# Context
+// from my IDE setup:", and the words under "## My request:" or "## My request for Codex:".
+func codexPrompt(text string, content []codexText) string {
+	var files []string
+	if strings.HasPrefix(text, "# ") {
+		if loc := reCodexRequest.FindStringIndex(text); loc != nil {
+			head := text[:loc[0]]
+			text = jsTrim(text[loc[1]:])
+			if i := strings.Index(head, "# Files mentioned by the user"); i >= 0 {
+				section := head[i:]
+				if j := strings.Index(section, "\n# "); j >= 0 {
+					section = section[:j]
+				}
+				for _, m := range reCodexMention.FindAllStringSubmatch(section, -1) {
+					files = append(files, m[2])
+				}
+			}
+		}
+	}
+	for _, c := range content {
+		if c.Path != "" { // a local_image
+			files = append(files, c.Path)
+		}
+	}
+	var attached []string
+	seen := map[string]bool{}
+	for _, f := range files {
+		if k := normPath(f); !seen[k] {
+			seen[k] = true
+			attached = append(attached, f)
+		}
+	}
+	if len(attached) == 0 {
+		return text
+	}
+	return jsTrim(text + "\n[attached: " + strings.Join(attached, ", ") + "]")
+}
+
+// codexDurationMS is how long a command ran; Codex writes {"secs": .., "nanos": ..}.
+func codexDurationMS(raw json.RawMessage) int64 {
+	var d struct{ Secs, Nanos int64 }
+	if json.Unmarshal(raw, &d) != nil || d.Secs < 0 || d.Nanos < 0 {
+		return 0
+	}
+	return d.Secs*1000 + d.Nanos/1_000_000
+}
+
+// localPath is a folder Codex names as a file:// URL, as a path.
+func localPath(s string) string {
+	if !strings.HasPrefix(s, "file://") {
+		return s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:] // /D:/x is D:/x
+	}
+	return filepath.FromSlash(p)
+}
+
 // codexEvents turns one finished Codex item into the events read_session shows.
 func codexEvents(raw json.RawMessage, at int64) []*event {
 	var it codexItem
@@ -518,19 +622,31 @@ func codexEvents(raw json.RawMessage, at int64) []*event {
 	case "UserMessage":
 		text := jsTrim(textsOf(it.Content))
 		switch {
-		case text == "" || (strings.HasPrefix(text, "<") && strings.HasSuffix(text, ">")):
+		case strings.HasPrefix(text, "<") && strings.HasSuffix(text, ">"):
 			return nil // context Codex adds, not the user's words
 		case strings.HasPrefix(text, "claude-bridge:"):
 			return []*event{{Kind: "wake", At: at, Text: text}}
 		}
+		if text = codexPrompt(text, it.Content); text == "" {
+			return nil
+		}
 		return []*event{{Kind: "prompt", At: at, Text: text}}
+	case "HookPrompt":
+		// What a hook gave the thread in its turn: the bridge's messages at its end, its unread count with a prompt.
+		var out []*event
+		for _, f := range it.Fragments {
+			if text := jsTrim(f.Text); strings.HasPrefix(text, "claude-bridge:") {
+				out = append(out, &event{Kind: "bridge", At: at, Text: text})
+			}
+		}
+		return out
 	case "AgentMessage":
 		if text := textsOf(it.Content); jsTrim(text) != "" {
 			return []*event{{Kind: "reply", At: at, Text: text, From: "Codex"}}
 		}
 	case "CommandExecution":
 		name, script := codexCommand(it.Command)
-		call := &event{Kind: "call", At: at, Name: name, Input: jobj{"command": script}}
+		call := &event{Kind: "call", At: at - codexDurationMS(it.Duration), Name: name, Input: jobj{"command": script}, Cwd: localPath(it.Cwd)}
 		call.Result = &event{Kind: "result", At: at, Name: name, Input: call.Input, Text: it.AggregatedOutput,
 			IsError: (it.ExitCode != nil && *it.ExitCode != 0) || it.Status == "failed"}
 		return []*event{call, call.Result}
@@ -547,9 +663,9 @@ func codexEvents(raw json.RawMessage, at int64) []*event {
 			if c.Type == "add" {
 				name = "Write"
 			}
-			out = append(out, &event{Kind: "call", At: at, Name: name, Input: jobj{"file_path": f}})
+			out = append(out, &event{Kind: "call", At: at, Name: name, Input: jobj{"file_path": localPath(f)}})
 			if c.MovePath != "" {
-				out = append(out, &event{Kind: "call", At: at, Name: "Write", Input: jobj{"file_path": c.MovePath}})
+				out = append(out, &event{Kind: "call", At: at, Name: "Write", Input: jobj{"file_path": localPath(c.MovePath)}})
 			}
 		}
 		return out
@@ -572,7 +688,7 @@ func codexEvents(raw json.RawMessage, at int64) []*event {
 		return []*event{call, res}
 	case "ImageView":
 		if it.Path != "" {
-			return []*event{{Kind: "call", At: at, Name: "Read", Input: jobj{"file_path": it.Path}}}
+			return []*event{{Kind: "call", At: at, Name: "Read", Input: jobj{"file_path": localPath(it.Path)}}}
 		}
 	}
 	return nil
