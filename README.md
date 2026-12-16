@@ -1,5 +1,7 @@
 # claude-bridge
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-cosmintrica-claude-bridge-c5f9b68f/badge.svg)](https://www.tensorblock.co/mcp/servers/github-cosmintrica-claude-bridge-c5f9b68f)
+
 A local MCP server that lets the Claude Code sessions on one computer work together across every Claude account: each Claude Desktop window (Code tab) and the terminal CLI, and [Codex](#codex) threads too. Nothing leaves the computer.
 
 Romanian user guide: [GHID.md](GHID.md).
